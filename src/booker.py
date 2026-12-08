@@ -22,24 +22,21 @@ import time
 
 from src.cdp import ChromeNotRunning, Tab, js_by_text
 
-BOOK_URL = "https://cgv.co.kr/cnm/movieBook/movie"
+BOOK_URL = "https://cgv.co.kr/cnm/movieBook/cinema"
 HOME_URL = "https://cgv.co.kr/"
 VISITOR_URL_PART = "selectVisitorCnt"
 
 
 # 각 단계가 끝났는지 판정하는 JS 조건. 고정 sleep 대신 이것을 기다립니다.
-JS_THEATER_MODAL = ("[...document.querySelectorAll('.cgv-modal')]"
-                    ".filter(m=>m.offsetWidth||m.offsetHeight)"
-                    ".some(m=>(m.innerText||'').includes('지역별'))")
-JS_CONFIRM_BTN = ("[...document.querySelectorAll('.cgv-modal button')]"
-                  ".some(b=>(b.innerText||'').trim()==='극장선택')")
-JS_THEATER_OK = "!document.body.innerText.includes('선택 된 극장이 없습니다')"
-JS_MOVIE_LIST = ("[...document.querySelectorAll('.cgv-modal')]"
-                 ".filter(m=>m.offsetWidth||m.offsetHeight)"
-                 ".some(m=>m.querySelector('ul[class*=\"mvList\"] button'))")
-JS_DATES_READY = ("[...document.querySelectorAll('[class*=\"dayScroll_scrollItem\"]')]"
-                  ".some(e=>!/disabled/i.test((e.className||'').toString()))")
 JS_SHOWTIMES = "document.querySelectorAll('[class*=\"screenInfo_timeItem\"]').length>0"
+JS_DIALOG_OPEN = "!!document.querySelector('#search1')"
+JS_THEATER_TABS = "[...document.querySelectorAll('[class*=\"roundtab_tabTitle\"]')].length>0"
+# 극장 선택 다이얼로그를 여는 버튼(상단 '자주가는 CGV 목록 수정' = + 아이콘).
+# 아이콘 버튼이라 보이는 글자는 없고 voice-only 텍스트로 식별합니다.
+JS_OPEN_THEATER_DIALOG = """
+  return [...document.querySelectorAll('button')]
+    .filter(e => /자주가는 CGV 목록 수정/.test(e.innerText || e.textContent || ''));
+"""
 JS_SEATMAP_OPEN = ("(()=>{const c=document.querySelector('[class*=\"seatMap_container\"]');"
                    "if(!c||getComputedStyle(c).visibility!=='visible')return false;"
                    "return [...document.querySelectorAll('button[data-seatlocno]')]"
@@ -69,189 +66,141 @@ def _theater_name(schedule: dict) -> str:
     return (schedule.get("siteNm") or "").replace("CGV", "").strip()
 
 
-def _js_modal(marker: str, inner_selector: str, want: str,
-              exact: bool = False) -> str:
-    """특정 모달 안에서만 요소를 찾는 JS.
-
-    CGV는 영화 모달과 극장 모달을 같은 z-index(300)로 동시에 띄웁니다.
-    DOM 뒤쪽 모달이 앞쪽을 덮으므로, 페이지 전체를 훑으면 가려진 모달의
-    요소를 잡아 클릭이 먹지 않습니다. 대상 모달로 범위를 한정합니다.
-    """
-    cmp = ("t === want" if exact else "t.includes(want)")
-    return f"""
-      const marker = {json.dumps(marker)}, want = {json.dumps(want)};
-      const norm = s => (s || '').trim().replace(/\\s+/g, ' ');
-      const modal = [...document.querySelectorAll('.cgv-modal')]
-        .filter(m => (m.offsetWidth || m.offsetHeight))
-        .filter(m => (m.innerText || '').includes(marker))
-        .pop();
-      if (!modal) return null;
-      return [...modal.querySelectorAll({json.dumps(inner_selector)})]
-        .filter(e => {{ const t = norm(e.innerText); return {cmp}; }});
-    """
+def _active_theater(tab) -> str:
+    """상단에서 현재 선택된 극장 이름(활성 탭)."""
+    return (tab.ev("""
+      (() => {
+        const t = document.querySelector('[class*="roundtab_tabTitleAct"]');
+        return t ? (t.innerText || '').trim() : '';
+      })()
+    """) or "").strip()
 
 
-def _js_movie_in_list(movie: str) -> str:
-    """영화 목록 모달 안에서 해당 영화 버튼을 찾는 JS.
+def _js_theater_tab(theater: str) -> str:
+    """상단 극장 탭(즐겨찾기/최근 선택)에서 해당 극장 버튼(정확 일치).
 
-    텍스트 마커로 모달을 고르면 안 됩니다. '검색'은 영화 모달과 극장 모달
-    양쪽에 있어서 잘못된 모달을 잡습니다. mvList를 품은 모달로 특정합니다.
+    위치가 아니라 극장명으로 찾습니다. 입력창에 타이핑하지 않으므로 같은
+    이름을 가진 요소는 극장 탭/목록 항목뿐이라 충돌하지 않습니다.
     """
     return f"""
-      const want = {json.dumps(movie)};
-      const modal = [...document.querySelectorAll('.cgv-modal')]
-        .filter(m => (m.offsetWidth || m.offsetHeight))
-        .filter(m => m.querySelector('ul[class*="mvList"]'))
-        .pop();
-      if (!modal) return null;
-      return [...modal.querySelectorAll('ul[class*="mvList"] button')]
-        .filter(e => (e.innerText || '').includes(want));
+      const want = {json.dumps(theater)};
+      return [...document.querySelectorAll('[class*="roundtab_tabTitle"]')]
+        .filter(e => (e.offsetWidth || e.offsetHeight))
+        .filter(e => (e.innerText || '').trim() === want);
     """
 
 
-def _movie_list_open(tab) -> bool:
-    return bool(tab.ev("""
-      [...document.querySelectorAll('.cgv-modal')]
-        .filter(m => (m.offsetWidth || m.offsetHeight))
-        .some(m => m.querySelector('ul[class*="mvList"] button'))
-    """))
+def _dialog_root_js() -> str:
+    """극장 선택 다이얼로그 루트를 찾는 JS 조각(#search1 기준)."""
+    return ("const inp = document.querySelector('#search1');"
+            "const root = inp ? (inp.closest('dialog')"
+            " || inp.closest('[role=\"dialog\"]')"
+            " || inp.closest('[class*=\"modal\" i]') || document) : document;")
 
 
-def _staged(tab, movie: str) -> bool:
-    """그 영화의 회차 목록이 떠 있는 상태인지 확인합니다.
-
-    날짜는 보지 않습니다. 비싼 것은 첫 페이지 로드(약 4초)이고 날짜
-    클릭은 0.13초라, 날짜별로 예열하면 브라우저만 계속 헤집게 됩니다.
+def _js_dialog_theater(theater: str) -> str:
+    """극장 선택 다이얼로그 목록에서 해당 극장 버튼(정확 일치)."""
+    return f"""
+      const want = {json.dumps(theater)};
+      {_dialog_root_js()}
+      return [...root.querySelectorAll('button')]
+        .filter(e => (e.offsetWidth || e.offsetHeight))
+        .filter(e => (e.innerText || '').trim() === want);
     """
-    return bool(tab.ev(rf"""
+
+
+def _js_region_tab(index: int) -> str:
+    """다이얼로그 지역 탭 중 index번째('서울(28)' 등; 개수 '(N)'로 식별)."""
+    return f"""
+      {_dialog_root_js()}
+      const tabs = [...root.querySelectorAll('button')]
+        .filter(e => /\\(\\d+\\)/.test((e.innerText || '')));
+      return tabs[{index}] ? [tabs[{index}]] : [];
+    """
+
+
+def _region_tab_count(tab) -> int:
+    return int(tab.ev(f"""
       (() => {{
-        if (!location.href.includes('/cnm/movieBook/movie')) return false;
-        if (!document.body.innerText.includes({json.dumps(movie)})) return false;
-        return document.querySelectorAll('[class*="screenInfo_timeItem"]').length > 0;
+        {_dialog_root_js()}
+        return [...root.querySelectorAll('button')]
+          .filter(e => /\\(\\d+\\)/.test((e.innerText || ''))).length;
       }})()
-    """))
+    """) or 0)
 
 
-def is_staged(schedule: dict, movie_filter: str = "",
-              port: int = 9222) -> bool:
-    """예열되어 있는지만 가볍게 확인합니다 (브라우저를 건드리지 않음)."""
-    movie = movie_filter or schedule.get("movNm", "")
-    try:
-        tab = Tab(port=port)
-    except ChromeNotRunning:
-        return False
-    try:
-        return _staged(tab, movie)
-    except Exception:
-        return False
-    finally:
-        tab.close()
-
-
-def prepare(schedule: dict, movie_filter: str = "", screen_filter: str = "",
-            port: int = 9222) -> bool:
-    """예매 화면을 회차 목록까지 미리 열어둡니다 (예열).
-
-    취소표가 뜬 뒤 첫 페이지 로드에 4초 가까이 쓰이므로, 미리 이 상태로
-    대기해두면 회차 클릭부터 시작할 수 있습니다.
-    """
-    try:
-        tab = Tab(port=port)
-    except ChromeNotRunning:
-        return False
-    try:
-        return _stage(tab, schedule, movie_filter, screen_filter)
-    except Exception:
-        return False
-    finally:
-        tab.close()
+def _present(tab, finder_js: str) -> bool:
+    """finder_js(요소 배열 반환)가 하나라도 찾으면 True."""
+    return bool(tab.ev(
+        f"(()=>{{const r=(()=>{{{finder_js}}})();"
+        f"return Array.isArray(r)&&r.length>0;}})()"))
 
 
 def _stage(tab, schedule: dict, movie: str, screen_filter: str,
            stage_timeout: float = 10.0) -> bool:
-    """극장 → 영화 → 날짜까지 진행해 회차 목록을 띄웁니다.
+    """극장별 예매 페이지를 열어 타겟 극장의 회차 목록을 띄웁니다.
 
-    stage_timeout: 예매 페이지(극장 모달/영화 목록)가 뜰 때까지 기다리는
-    시간. 오픈런 대기열이 이 안에 통과되면 그대로 예매가 이어집니다.
+    신 예매 UI(/cnm/movieBook/cinema)는 극장만 고르면 그 극장의 모든 영화
+    회차가 한 번에 뜹니다. 영화 선택 단계는 없고, 날짜·회차는 book()이 고릅니다.
+    로그인 상태에선 즐겨찾기 극장이 기본 선택돼 있어, 엉뚱한 극장에서 예매되지
+    않도록(과거 '용산이 남아 천호 예매가 용산에서 진행' 버그) 타겟 극장을 매번
+    명시적으로 다시 고릅니다.
+
+    stage_timeout: 페이지(극장 탭/선택 다이얼로그)가 뜰 때까지 기다리는 시간.
+    오픈런 대기열이 이 안에 통과되면 그대로 예매가 이어집니다.
     """
-    ymd = schedule.get("scnYmd", "")
     theater = _theater_name(schedule)
-    movie = movie or schedule.get("movNm", "")
 
-    # 예전엔 이미 그 영화 회차가 떠 있으면(_staged) 통째로 건너뛰고, 극장이
-    # 아무거나 선택돼 있으면(_theater_chosen) 극장 선택을 건너뛰었다. 그런데
-    # 둘 다 "어느 극장인지"를 안 봐서, 여러 극장을 감시하면 이전에 쓰던 극장
-    # (예: 용산)이 남은 채로 다른 극장(천호) 예매가 엉뚱하게 용산에서 진행되는
-    # 버그가 있었다. 그래서 매번 goto 후 타겟 극장을 명시적으로 다시 고른다.
-    # (goto하면 지역별 모달이 떠서 항상 선택 가능. screen_filter는 회차를
-    # 상영관 이름으로 고르므로 여기선 쓰지 않는다.)
     tab.goto(BOOK_URL)
-    tab.wait_for(f"({JS_THEATER_MODAL})||({JS_MOVIE_LIST})",
+    tab.wait_for(f"({JS_THEATER_TABS})||({JS_DIALOG_OPEN})",
                  timeout=stage_timeout)
     _mark("① 페이지 로드")
 
-    # 극장 목록이 실제로 그려질 때까지 기다린 뒤 딱 한 번 클릭합니다.
-    # 준비 전에 누르면 빗나가고, until 실패로 재클릭하면 선택이 토글로 풀립니다.
-    theater_js = _js_modal("지역별", "button, span, li, div, label",
-                           theater, exact=True)
-    if not tab.wait_for(
-        f"(()=>{{const r=(()=>{{{theater_js}}})();"
-        f"return Array.isArray(r)&&r.length>0;}})()", timeout=8
-    ):
-        _log(f"극장 '{theater}' 목록이 나타나지 않았습니다.")
+    if not _select_theater(tab, theater, timeout=stage_timeout):
         return False
-    if not tab.click(theater_js, until=JS_CONFIRM_BTN, timeout=8):
-        _log(f"극장 '{theater}' 를 찾지 못했습니다.")
-        return False
-    _mark("③ 극장 클릭")
-    if not tab.click(_js_modal("지역별", "button", "극장선택", exact=True),
-                     until=JS_THEATER_OK, timeout=8, retries=2):
-        _log(f"극장 '{theater}' 가 선택되지 않았습니다.")
-        return False
-    _mark("④ 극장선택 확정")
-
-    if not _movie_list_open(tab):
-        tab.click(js_by_text("전체보기", tags="button, a"),
-                  until=JS_MOVIE_LIST, timeout=5, retries=1)
-    if _movie_list_open(tab):
-        if not tab.click(_js_movie_in_list(movie),
-                         until=JS_DATES_READY, timeout=8):
-            _log(f"영화 '{movie}' 를 목록에서 찾지 못했습니다.")
-            return False
-    else:
-        _log("영화 목록을 열지 못했습니다.")
-        return False
-
-    _mark("⑤ 영화 클릭")
-    # 날짜는 고르지 않습니다. 영화를 고르면 CGV가 첫 상영일을 자동 선택해
-    # 회차 목록이 뜨고, 실제 예매 시 book()이 목표 날짜를 클릭합니다.
-    return tab.wait_for(JS_SHOWTIMES, timeout=8)
+    _mark("③ 극장 선택")
+    return tab.ev(f"!!({JS_SHOWTIMES})")
 
 
-def _theater_chosen(tab) -> bool:
-    """극장이 실제로 선택됐는지 확인합니다."""
-    return not bool(tab.ev("""
-      document.body.innerText.includes('선택 된 극장이 없습니다')
-    """))
+def _select_theater(tab, theater: str, timeout: float = 10.0) -> bool:
+    """타겟 극장을 골라 그 극장의 회차 목록이 뜬 상태로 만듭니다.
 
-
-def _js_modal_present(marker: str) -> str:
-    return f"""
-      const marker = {json.dumps(marker)};
-      const m = [...document.querySelectorAll('.cgv-modal')]
-        .filter(x => (x.offsetWidth || x.offsetHeight))
-        .filter(x => (x.innerText || '').includes(marker));
-      return m.length ? [m.pop()] : null;
+    ① 이미 그 극장이면 통과 → ② 상단 극장 탭(즐겨찾기)에 있으면 클릭 →
+    ③ 극장 선택 다이얼로그를 열고 지역 탭을 돌며 극장명으로 찾아 클릭.
+    모두 위치가 아니라 DOM(클래스·정확한 극장명)으로 찾습니다. 각 선택 뒤
+    활성 극장이 타겟과 같은지 확인해 엉뚱한 극장으로 진행되는 것을 막습니다.
     """
+    if _active_theater(tab) == theater and tab.ev(f"!!({JS_SHOWTIMES})"):
+        return True
 
+    # 상단 극장 탭에 있으면 (즐겨찾기/최근) 바로 클릭 — 가장 빠르고 안정적.
+    if _present(tab, _js_theater_tab(theater)):
+        if (tab.click(_js_theater_tab(theater), until=JS_SHOWTIMES,
+                      timeout=timeout)
+                and _active_theater(tab) == theater):
+            return True
 
-def _modal_open(tab, marker: str) -> bool:
-    """해당 모달이 화면에 떠 있는지 확인합니다 (클릭 가능 여부와 무관)."""
-    return bool(tab.ev(f"""
-      [...document.querySelectorAll('.cgv-modal')]
-        .filter(x => (x.offsetWidth || x.offsetHeight))
-        .some(x => (x.innerText || '').includes({json.dumps(marker)}))
-    """))
+    # 극장 선택 다이얼로그를 열고(이미 열려 있으면 생략) 극장을 찾습니다.
+    if not tab.ev(f"!!({JS_DIALOG_OPEN})"):
+        if not tab.click(JS_OPEN_THEATER_DIALOG, until=JS_DIALOG_OPEN,
+                         timeout=6):
+            _log("극장 선택창을 열지 못했습니다.")
+            return False
+
+    # 현재 탭(-1)에서 먼저 찾고, 없으면 지역 탭을 하나씩 눌러보며 찾습니다.
+    # 지역을 미리 알 수 없으므로(스케줄에 지역 정보 없음) 순회합니다(≤9회).
+    for i in range(-1, _region_tab_count(tab)):
+        if i >= 0:
+            tab.click(_js_region_tab(i), wait=0.5)
+        if _present(tab, _js_dialog_theater(theater)):
+            if (tab.click(_js_dialog_theater(theater), until=JS_SHOWTIMES,
+                          timeout=timeout)
+                    and _active_theater(tab) == theater):
+                return True
+            break
+
+    _log(f"극장 '{theater}' 를 선택하지 못했습니다.")
+    return False
 
 
 def _js_date_item(ymd: str) -> str:
@@ -308,19 +257,19 @@ def js_showtime_ready(hhmm: str, screen: str, free: int, total: int) -> str:
     API 값과 대조하면 그 날짜의 목록인지 확실히 알 수 있습니다.
     잔여석은 몇 초 사이 변하므로 여유를 둡니다.
     """
+    # total(API 총좌석)에 의존하지 않고 칸에 표시된 잔여석을 API 잔여석과
+    # 대조합니다. 신 UI는 '265/289석'처럼 잔여/총이 함께 있어, 잔여만 비교해도
+    # 그 날짜의 목록인지 분간됩니다(날짜마다 잔여가 다름).
     tol = max(5, int(free * 0.3)) if free else 10 ** 9
     return rf"""
       (() => {{
         const want = {json.dumps(hhmm)}, screen = {json.dumps(screen)};
         const norm = s => (s || '').trim().replace(/\s+/g, ' ');
-        const blocks = [...document.querySelectorAll('div, section, li')]
-          .filter(e => (e.innerText || '').includes(screen))
-          .filter(e => e.querySelectorAll('[class*="screenInfo_timeItem"]').length);
-        const scope = blocks.length ? blocks[blocks.length - 1] : document;
-        return [...scope.querySelectorAll('[class*="screenInfo_timeItem"]')]
-          .filter(e => norm(e.innerText).startsWith(want))
+        return [...document.querySelectorAll('[class*="screenInfo_timeItem"]')]
+          .filter(e => {{ const t = norm(e.innerText);
+            return t.startsWith(want) && t.includes(screen); }})
           .some(e => {{
-            const m = norm(e.innerText).match(/(\d+)\s*\/\s*{total}\s*석/);
+            const m = norm(e.innerText).match(/(\d+)\s*\/\s*\d+\s*석/);
             if (!m) return false;
             return Math.abs(Number(m[1]) - {free}) <= {tol};
           }});
@@ -328,47 +277,24 @@ def js_showtime_ready(hhmm: str, screen: str, free: int, total: int) -> str:
     """
 
 
-def js_showtime_present(hhmm: str, screen: str) -> str:
-    """목표 상영관·회차가 화면 목록에 실제로 있는지 판정하는 JS 조건.
-
-    날짜를 클릭한 뒤 '회차 항목이 있으면 통과'로 기다리면, 이전 날짜의
-    낡은 목록에서 그대로 클릭하게 됩니다. 목표 회차가 나타날 때까지
-    기다려야 갱신이 끝난 것을 보장할 수 있습니다.
-    """
-    return f"""
-      (() => {{
-        const want = {json.dumps(hhmm)}, screen = {json.dumps(screen)};
-        const norm = s => (s || '').trim().replace(/\\s+/g, ' ');
-        const blocks = [...document.querySelectorAll('div, section, li')]
-          .filter(e => (e.innerText || '').includes(screen))
-          .filter(e => e.querySelectorAll('[class*="screenInfo_timeItem"]').length);
-        const scope = blocks.length ? blocks[blocks.length - 1] : document;
-        return [...scope.querySelectorAll('[class*="screenInfo_timeItem"]')]
-          .some(e => norm(e.innerText).startsWith(want));
-      }})()
-    """
-
-
 def _js_showtime(hhmm: str, screen: str) -> str:
-    """상영관 + 시작시간으로 회차 항목을 찾는 JS (매진 항목은 제외).
+    """상영관 + 시작시간으로 회차 칸을 찾는 JS (매진/비활성 제외).
 
-    시작시간만 보면 안 됩니다. 같은 극장의 다른 상영관에 같은 시간대가
-    있어서 엉뚱한 관을 고릅니다. 실제로 IMAX관에 없는 25:00 이 1관에
-    있어서 1관을 골랐고, 좌석 locNo가 맞지 않아 실패했습니다.
-    화면의 특별관 필터에 의존하지 않고 상영관 이름으로 직접 좁힙니다.
+    신 UI(/cinema)는 모든 영화 회차가 한 화면에 뜨고, 각 회차 칸 텍스트에
+    '12:20- 13:20 265/289석 15관 (Laser)'처럼 시간과 상영관이 함께 들어 있습니다.
+    한 상영관은 같은 시각에 한 회차뿐이라 시간+상영관이 칸을 유일하게 특정합니다.
+    (옛 /movie처럼 상영관 이름으로 '블록'을 좁히면, 여러 영화 섹션 중 엉뚱한
+    곳을 잡아 회차를 못 찾습니다. 그래서 칸 자체를 직접 매칭합니다.)
     """
     return f"""
       const want = {json.dumps(hhmm)}, screen = {json.dumps(screen)};
       const norm = s => (s || '').trim().replace(/\\s+/g, ' ');
-      // 상영관 블록: 제목에 상영관 이름이 있고 회차 항목을 품은 가장 안쪽 요소
-      const blocks = [...document.querySelectorAll('div, section, li')]
-        .filter(e => (e.innerText || '').includes(screen))
-        .filter(e => e.querySelectorAll('[class*="screenInfo_timeItem"]').length);
-      const scope = blocks.length ? blocks[blocks.length - 1] : document;
-      const items = [...scope.querySelectorAll('[class*="screenInfo_timeItem"]')]
+      const items = [...document.querySelectorAll('[class*="screenInfo_timeItem"]')]
         .filter(e => !/disabled/i.test((e.className || '').toString()))
-        .filter(e => norm(e.innerText).startsWith(want));
-      return items.map(e => e.querySelector('[class*="timeLink"]') || e);
+        .filter(e => {{ const t = norm(e.innerText);
+          return t.startsWith(want) && t.includes(screen); }});
+      return items.map(e => e.querySelector('[class*="timeLink"]')
+        || e.querySelector('button') || e);
     """
 
 
@@ -1060,10 +986,22 @@ def book(schedule: dict, seat_loc_nos: list[str], movie_filter: str = "",
             f"[...document.querySelectorAll('button[aria-label$=\"선택\"]')]"
             f".length > 0"
         )
-        if not tab.click(_js_showtime(hhmm, screen), until=js_visitor_page,
+        # 컬처데이(문화의 날) 회차는 안내 팝업이 끼어듭니다. 인원 페이지 또는
+        # 안내 모달 중 먼저 뜨는 것을 기다린 뒤, 모달이면 확인을 눌러 넘깁니다.
+        js_after_showtime = (
+            f"({js_visitor_page})||(({JS_ALERT_MODAL}).length>0)")
+        if not tab.click(_js_showtime(hhmm, screen), until=js_after_showtime,
                          timeout=12):
             _log(f"{screen} {hhmm} 회차를 선택하지 못했습니다 "
                  f"(매진되었을 수 있습니다).")
+            return False
+        if (msg := _blocking_alert(tab)):
+            _log(f"회차 안내 — {msg}")
+            _dismiss_alert(tab)
+        if not tab.ev(f"!!({js_visitor_page})") and not tab.wait_for(
+            js_visitor_page, timeout=8
+        ):
+            _log("인원 선택 페이지로 넘어가지 못했습니다.")
             return False
 
         _mark("⑧ 회차 클릭 → 인원페이지")
