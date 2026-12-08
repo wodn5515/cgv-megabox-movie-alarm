@@ -505,7 +505,11 @@ def _seatmap_matches(tab, schedule: dict) -> tuple[bool, str]:
     if not raw:
         return False, "좌석맵을 읽지 못했습니다"
     seen = json.loads(raw)
-    if total and seen["total"] != total:
+    # 총 좌석은 약간의 차이를 허용합니다. 압구정 IMAX처럼 프라이빗 박스(약
+    # 10석)가 API 총계엔 잡히지만 좌석 선택 화면엔 버튼으로 안 나오는 관이
+    # 있어서입니다. stale(이전 회차) 좌석맵은 관 자체가 달라 훨씬 크게
+    # 어긋나므로 이 여유로도 걸러집니다. 잔여석 대조가 2차 안전장치입니다.
+    if total and abs(seen["total"] - total) > max(12, total * 0.1):
         return False, f"총 좌석 불일치 (API {total} / 화면 {seen['total']})"
     # 잔여석은 몇 초 사이 변하므로 여유를 둡니다.
     if free and abs(seen["free"] - free) > max(5, free * 0.3):
