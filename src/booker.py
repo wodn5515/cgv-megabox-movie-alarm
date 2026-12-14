@@ -300,37 +300,45 @@ def js_showtime_ready(hhmm: str, screen: str, free: int, total: int) -> str:
     tol = max(5, int(free * 0.3)) if free else 10 ** 9
     return rf"""
       (() => {{
-        const want = {json.dumps(hhmm)}, screen = {json.dumps(screen)};
-        const norm = s => (s || '').trim().replace(/\s+/g, ' ');
-        return [...document.querySelectorAll('[class*="screenInfo_timeItem"]')]
-          .filter(e => {{ const t = norm(e.innerText);
-            return t.startsWith(want) && t.includes(screen); }})
-          .some(e => {{
-            const m = norm(e.innerText).match(/(\d+)\s*\/\s*\d+\s*석/);
-            if (!m) return false;
-            return Math.abs(Number(m[1]) - {free}) <= {tol};
-          }});
+        {_js_showtime_cells(hhmm, screen)}
+        return cells.some(e => {{
+          const m = norm(e.innerText).match(/(\d+)\s*\/\s*\d+\s*석/);
+          if (!m) return false;
+          return Math.abs(Number(m[1]) - {free}) <= {tol};
+        }});
       }})()
     """
 
 
-def _js_showtime(hhmm: str, screen: str) -> str:
-    """상영관 + 시작시간으로 회차 칸을 찾는 JS (매진/비활성 제외).
+def _js_showtime_cells(hhmm: str, screen: str) -> str:
+    """시작시간 + 상영관으로 회차 칸(들)을 고르는 JS 조각 → 변수 `cells`.
 
-    신 UI(/cinema)는 모든 영화 회차가 한 화면에 뜨고, 각 회차 칸 텍스트에
-    '12:20- 13:20 265/289석 15관 (Laser)'처럼 시간과 상영관이 함께 들어 있습니다.
-    한 상영관은 같은 시각에 한 회차뿐이라 시간+상영관이 칸을 유일하게 특정합니다.
-    (옛 /movie처럼 상영관 이름으로 '블록'을 좁히면, 여러 영화 섹션 중 엉뚱한
-    곳을 잡아 회차를 못 찾습니다. 그래서 칸 자체를 직접 매칭합니다.)
+    신 UI(/cinema)는 각 상영관을 한 블록(screenInfo_contentWrap)으로 묶고,
+    블록 제목에만 상영관 이름이 있습니다. 칸(timeItem)에는 시간·잔여석만 있고
+    상영관 이름이 없는 관(예: 천호 IMAX "20:50- 23:30 61/323석")이 있어,
+    칸 텍스트로 상영관을 매칭하면 못 찾습니다. 그래서 칸을 소속 블록으로
+    스코프해 블록 텍스트(제목 포함)로 상영관을 봅니다. 블록이 없으면(다른
+    레이아웃) 칸 텍스트로 폴백합니다. 한 상영관은 같은 시각에 한 회차뿐이라
+    시간+상영관이면 칸이 유일하게 특정됩니다.
     """
     return f"""
       const want = {json.dumps(hhmm)}, screen = {json.dumps(screen)};
       const norm = s => (s || '').trim().replace(/\\s+/g, ' ');
-      const items = [...document.querySelectorAll('[class*="screenInfo_timeItem"]')]
+      const cells = [...document.querySelectorAll('[class*="screenInfo_timeItem"]')]
         .filter(e => !/disabled/i.test((e.className || '').toString()))
-        .filter(e => {{ const t = norm(e.innerText);
-          return t.startsWith(want) && t.includes(screen); }});
-      return items.map(e => e.querySelector('[class*="timeLink"]')
+        .filter(e => norm(e.innerText).startsWith(want))
+        .filter(e => {{
+          const cw = e.closest('[class*="screenInfo_contentWrap"]');
+          return (cw ? norm(cw.textContent) : norm(e.innerText)).includes(screen);
+        }});
+    """
+
+
+def _js_showtime(hhmm: str, screen: str) -> str:
+    """상영관 + 시작시간으로 회차 칸의 클릭 대상을 찾는 JS (매진/비활성 제외)."""
+    return f"""
+      {_js_showtime_cells(hhmm, screen)}
+      return cells.map(e => e.querySelector('[class*="timeLink"]')
         || e.querySelector('button') || e);
     """
 
@@ -961,8 +969,9 @@ def _request_kakao_pay(tab, identity: dict, confirm_timeout: int,
 
     js_terms_ok = ("(()=>{const e=document.getElementById('chkAll');"
                    "return e?e.checked:false;})()")
-    if not tab.click(_js_checkbox_label("chkAll"), until=js_terms_ok,
-                     timeout=6):
+    # 좌표 클릭은 약관 라벨이 뷰포트 밖이면 씹히므로 js_click(_click_until).
+    if not _click_until(tab, _js_checkbox_label("chkAll"), js_terms_ok,
+                        timeout=6):
         _log("약관 전체 동의를 체크하지 못했습니다.")
         return False
 
