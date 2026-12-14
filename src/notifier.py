@@ -49,7 +49,11 @@ def _send_discord(webhook_url: str, payload: dict):
     if not webhook_url:
         return
     try:
-        requests.post(webhook_url, json=payload, timeout=10)
+        resp = requests.post(webhook_url, json=payload, timeout=10)
+        # 디코 웹훅 성공은 204. 404(Unknown Webhook) 등은 예외를 안 던지므로
+        # 상태코드를 직접 봐야 조용히 실패하지 않는다.
+        if resp.status_code >= 300:
+            print(f"[Discord 알림 실패] {resp.status_code} {resp.text[:200]}")
     except Exception as e:
         print(f"[Discord 알림 실패] {e}")
 
