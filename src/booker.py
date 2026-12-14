@@ -66,14 +66,33 @@ def _theater_name(schedule: dict) -> str:
     return (schedule.get("siteNm") or "").replace("CGV", "").strip()
 
 
-def _active_theater(tab) -> str:
-    """상단에서 현재 선택된 극장 이름(활성 탭)."""
-    return (tab.ev("""
-      (() => {
-        const t = document.querySelector('[class*="roundtab_tabTitleAct"]');
-        return t ? (t.innerText || '').trim() : '';
-      })()
-    """) or "").strip()
+def _js_theater_active(theater: str) -> str:
+    """현재 활성(선택된) 극장이 타겟인지 판정하는 JS 조건.
+
+    JS_SHOWTIMES(회차가 있는가)로 성공을 판정하면 안 됩니다. 로그인 상태엔
+    즐겨찾기 극장 회차가 이미 떠 있어 처음부터 참이라, 극장을 안 바꿔도
+    통과해버립니다. 활성 극장 자체가 타겟이 됐는지를 봐야 합니다.
+    """
+    return (f"(()=>{{const t=document.querySelector("
+            f"'[class*=\"roundtab_tabTitleAct\"]');"
+            f"return !!t&&(t.innerText||'').trim()==={json.dumps(theater)};}})()")
+
+
+def _click_until(tab, finder_js: str, until: str, timeout: float = 10.0,
+                 retries: int = 4) -> bool:
+    """el.click()(위치 무관)으로 눌러 조건이 참이 될 때까지 재시도.
+
+    좌표 클릭(tab.click→locate)은 스크롤 밖이거나 히트테스트에 걸리는 요소를
+    건너뜁니다. 다이얼로그 극장 목록은 스크롤되면 대상이 화면 밖에 놓여 좌표
+    클릭이 안 먹습니다. 날짜·좌석과 마찬가지로 js_click으로 눌러야 안정적입니다.
+    """
+    for _ in range(retries):
+        if tab.ev(f"!!({until})"):
+            return True
+        tab.js_click(finder_js)
+        if tab.wait_for(until, timeout=timeout / retries):
+            return True
+    return bool(tab.ev(f"!!({until})"))
 
 
 def _js_theater_tab(theater: str) -> str:
@@ -99,13 +118,17 @@ def _dialog_root_js() -> str:
 
 
 def _js_dialog_theater(theater: str) -> str:
-    """극장 선택 다이얼로그 목록에서 해당 극장 버튼(정확 일치)."""
+    """극장 선택 다이얼로그 목록에서 해당 극장 버튼.
+
+    목록 버튼 텍스트는 '왕십리\\n\\n11.9km'처럼 이름 뒤에 거리가 붙으므로
+    전체 일치가 아니라 첫 줄(극장명)로 비교합니다.
+    """
     return f"""
       const want = {json.dumps(theater)};
       {_dialog_root_js()}
       return [...root.querySelectorAll('button')]
         .filter(e => (e.offsetWidth || e.offsetHeight))
-        .filter(e => (e.innerText || '').trim() === want);
+        .filter(e => ((e.innerText || '').trim().split('\\n')[0].trim()) === want);
     """
 
 
@@ -167,36 +190,50 @@ def _select_theater(tab, theater: str, timeout: float = 10.0) -> bool:
 
     ① 이미 그 극장이면 통과 → ② 상단 극장 탭(즐겨찾기)에 있으면 클릭 →
     ③ 극장 선택 다이얼로그를 열고 지역 탭을 돌며 극장명으로 찾아 클릭.
-    모두 위치가 아니라 DOM(클래스·정확한 극장명)으로 찾습니다. 각 선택 뒤
-    활성 극장이 타겟과 같은지 확인해 엉뚱한 극장으로 진행되는 것을 막습니다.
+    모두 위치가 아니라 DOM(클래스·정확한 극장명)으로 찾고, 선택은 js_click으로
+    누릅니다. 성공은 '활성 극장이 타겟이 됨'으로 판정합니다(회차 유무 아님).
     """
-    if _active_theater(tab) == theater and tab.ev(f"!!({JS_SHOWTIMES})"):
+    active_ok = _js_theater_active(theater)
+    if tab.ev(f"!!({active_ok})") and tab.ev(f"!!({JS_SHOWTIMES})"):
         return True
 
-    # 상단 극장 탭에 있으면 (즐겨찾기/최근) 바로 클릭 — 가장 빠르고 안정적.
+    # ② 상단 극장 탭(즐겨찾기/최근)에 있으면 바로 선택.
     if _present(tab, _js_theater_tab(theater)):
-        if (tab.click(_js_theater_tab(theater), until=JS_SHOWTIMES,
-                      timeout=timeout)
-                and _active_theater(tab) == theater):
-            return True
+        if _click_until(tab, _js_theater_tab(theater), active_ok, timeout):
+            return tab.wait_for(JS_SHOWTIMES, timeout=timeout)
 
-    # 극장 선택 다이얼로그를 열고(이미 열려 있으면 생략) 극장을 찾습니다.
+    # ③ 극장 선택 다이얼로그를 열고(이미 열려 있으면 생략) 극장을 찾습니다.
     if not tab.ev(f"!!({JS_DIALOG_OPEN})"):
-        if not tab.click(JS_OPEN_THEATER_DIALOG, until=JS_DIALOG_OPEN,
-                         timeout=6):
+        if not _click_until(tab, JS_OPEN_THEATER_DIALOG, JS_DIALOG_OPEN,
+                            timeout=6):
             _log("극장 선택창을 열지 못했습니다.")
             return False
 
+    # 지역 탭이 그려질 때까지 기다립니다. #search1(다이얼로그)은 지역 탭보다
+    # ~100ms 먼저 나타나, 바로 세면 0개로 잡혀 순회를 통째로 건너뜁니다
+    # (비즐겨찾기 극장을 못 고르던 원인).
+    region_ready = (
+        f"(()=>{{{_dialog_root_js()}"
+        f"return [...root.querySelectorAll('button')]"
+        f".filter(e=>/\\(\\d+\\)/.test((e.innerText||''))).length>0;}})()")
+    tab.wait_for(region_ready, timeout=5)
+    n = _region_tab_count(tab)
+
     # 현재 탭(-1)에서 먼저 찾고, 없으면 지역 탭을 하나씩 눌러보며 찾습니다.
     # 지역을 미리 알 수 없으므로(스케줄에 지역 정보 없음) 순회합니다(≤9회).
-    for i in range(-1, _region_tab_count(tab)):
+    theater_present = (
+        f"(()=>{{const r=(()=>{{{_js_dialog_theater(theater)}}})();"
+        f"return Array.isArray(r)&&r.length>0;}})()")
+    for i in range(-1, n):
         if i >= 0:
-            tab.click(_js_region_tab(i), wait=0.5)
-        if _present(tab, _js_dialog_theater(theater)):
-            if (tab.click(_js_dialog_theater(theater), until=JS_SHOWTIMES,
-                          timeout=timeout)
-                    and _active_theater(tab) == theater):
-                return True
+            tab.js_click(_js_region_tab(i))
+            # 지역 목록이 비동기로 바뀌므로 극장이 나타날 때까지 잠깐 기다립니다.
+            tab.wait_for(theater_present, timeout=2)
+        here = _present(tab, _js_dialog_theater(theater))
+        if here:
+            if _click_until(tab, _js_dialog_theater(theater), active_ok,
+                            timeout):
+                return tab.wait_for(JS_SHOWTIMES, timeout=timeout)
             break
 
     _log(f"극장 '{theater}' 를 선택하지 못했습니다.")
@@ -857,16 +894,33 @@ def _to_payment_page(tab) -> bool:
     """
     # 좌석 맵 모달이 열려 있으면 '선택완료'로 닫습니다.
     if tab.ev(f"!!({JS_SEATMAP_MODAL})"):
-        if not tab.click(js_by_text("선택완료", tags="button"),
-                         until=f"!({JS_SEATMAP_MODAL})", timeout=8):
+        # 좌표 클릭(tab.click)은 모달이 스크롤되면 화면 밖 버튼을 건너뛰므로
+        # 극장·좌석과 같이 js_click(_click_until)으로 누릅니다.
+        if not _click_until(tab, js_by_text("선택완료", tags="button"),
+                            f"!({JS_SEATMAP_MODAL})", timeout=8):
             _log("'선택완료'를 누르지 못했습니다.")
             return False
     _dismiss_timer(tab)
 
-    # 결제하기 → '결제 전 확인해 주세요' 안내 모달이 뜹니다.
-    if not tab.click(JS_PAY_BTN,
-                     until="!!document.querySelector('.cgv-modal.active')",
-                     timeout=8):
+    # 하단 '결제하기' 바 → '결제 전 확인' 모달. 좌표 클릭은 하단 고정 바가
+    # 뷰포트 밖이면 실패하므로 js_click. 극장에 따라(예: 왕십리 안마석) 먼저
+    # 안내 알림(확인 버튼)이 끼어들고, 닫아도 모달이 자동으로 뜨지 않아 다시
+    # 눌러야 하므로 (결제하기 → 안내 닫기)를 최대 3회 반복합니다.
+    js_confirm_modal = ("[...document.querySelectorAll('.cgv-modal.active')]"
+        ".some(m=>[...m.querySelectorAll('button')]"
+        ".some(b=>(b.innerText||'').trim()==='결제하기'))")
+    js_alert = "document.querySelector('.cgv-modal.modal-alert.active')"
+    for _ in range(3):
+        if tab.ev(f"!!({js_confirm_modal})"):
+            break
+        _click_until(tab, JS_PAY_BTN,
+                     f"({js_confirm_modal})||(!!{js_alert})", timeout=8)
+        if tab.ev(f"!!{js_alert}"):
+            tab.click(f"""const m={js_alert};if(!m)return null;
+              return [...m.querySelectorAll('button')]
+                .filter(b=>(b.innerText||'').trim()==='확인');""",
+              until=f"!{js_alert}", timeout=4)
+    if not tab.ev(f"!!({js_confirm_modal})"):
         _log("결제하기 버튼을 누르지 못했습니다.")
         return False
 
