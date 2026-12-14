@@ -1059,8 +1059,15 @@ def book(schedule: dict, seat_loc_nos: list[str], movie_filter: str = "",
         # 안내 모달 중 먼저 뜨는 것을 기다린 뒤, 모달이면 확인을 눌러 넘깁니다.
         js_after_showtime = (
             f"({js_visitor_page})||(({JS_ALERT_MODAL}).length>0)")
-        if not tab.click(_js_showtime(hhmm, screen), until=js_after_showtime,
-                         timeout=12):
+        # 회차 셀은 세로로 길어 좌표 클릭이 미끄러지고, 아래쪽 회차는 화면 밖이라
+        # locate가 건너뜁니다. 그래서 인원 '선택' 버튼과 같은 el.click으로 누릅니다.
+        # 눌러도 인원 페이지로 안 넘어가면 재클릭(총 ~12초).
+        for _ in range(3):
+            if tab.js_click(_js_showtime(hhmm, screen)) and tab.wait_for(
+                js_after_showtime, timeout=4
+            ):
+                break
+        else:
             _log(f"{screen} {hhmm} 회차를 선택하지 못했습니다 "
                  f"(매진되었을 수 있습니다).")
             return False
