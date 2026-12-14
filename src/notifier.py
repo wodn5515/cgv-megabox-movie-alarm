@@ -58,6 +58,43 @@ def _send_discord(webhook_url: str, payload: dict):
         print(f"[Discord 알림 실패] {e}")
 
 
+def _send_discord_image(webhook_url: str, image: bytes, content: str):
+    """QR 등 이미지를 디코 웹훅에 첨부로 보냅니다 (멀티파트)."""
+    if not webhook_url or not image:
+        return
+    try:
+        resp = requests.post(
+            webhook_url,
+            data={"content": content},
+            files={"file": ("qr.png", image, "image/png")},
+            timeout=15,
+        )
+        if resp.status_code >= 300:
+            print(f"[Discord QR 전송 실패] {resp.status_code} {resp.text[:200]}")
+    except Exception as e:
+        print(f"[Discord QR 전송 실패] {e}")
+
+
+def _send_telegram_photo(cfg: dict | None, image: bytes, caption: str):
+    """QR 등 이미지를 텔레그램 sendPhoto로 보냅니다."""
+    cfg = cfg or {}
+    token = cfg.get("bot_token", "")
+    chat_id = cfg.get("chat_id", "")
+    if not token or not chat_id or not image:
+        return
+    try:
+        resp = requests.post(
+            f"https://api.telegram.org/bot{token}/sendPhoto",
+            data={"chat_id": str(chat_id), "caption": caption},
+            files={"photo": ("qr.png", image, "image/png")},
+            timeout=15,
+        )
+        if resp.status_code != 200:
+            print(f"[텔레그램 QR 전송 실패] {resp.status_code} {resp.text[:200]}")
+    except Exception as e:
+        print(f"[텔레그램 QR 전송 실패] {e}")
+
+
 def _telegram_cfg(notif: dict) -> dict:
     return notif.get("telegram") or {}
 
@@ -166,7 +203,8 @@ def notify_cancel(notif: dict, target_name: str, info: dict):
     send_telegram(_telegram_cfg(notif), "\n".join(telegram_lines))
 
 
-def notify_pay_request(notif: dict, target_name: str, method: str, info: dict):
+def notify_pay_request(notif: dict, target_name: str, method: str, info: dict,
+                       image: bytes | None = None):
     """auto_pay로 결제요청(QR/카톡)이 나갔을 때, 결제 마무리를 재촉합니다.
 
     좌석은 이미 선점됐고 QR 스캔·카톡 승인만 하면 되는 상태이므로, 놓치지
@@ -195,6 +233,16 @@ def notify_pay_request(notif: dict, target_name: str, method: str, info: dict):
     send_telegram(_telegram_cfg(notif), "\n".join(
         l.replace("**", "") for l in lines if l != "@here"
     ))
+
+    # QR 화면 캡처가 있으면 이미지로도 보내, 폰 하나로(화면공유·스캔 없이)
+    # 바로 스캔/승인할 수 있게 한다. 이미지 실패해도 위 텍스트 알림은 이미 나갔다.
+    if image:
+        cap = f"💳 결제 QR — {target_name}\n{headline}"
+        if seats_str:
+            cap += f"\n좌석: {seats_str}"
+        cap += "\n폰 카카오페이로 이 QR을 스캔하세요 (미결제 시 곧 풀림)"
+        _send_discord_image(notif.get("discord_webhook_url", ""), image, cap)
+        _send_telegram_photo(_telegram_cfg(notif), image, cap)
 
 
 def _format_uptime(seconds: float) -> str:

@@ -89,6 +89,13 @@ class Tab:
         except RuntimeError:
             pass
 
+    def screenshot(self) -> bytes:
+        """현재 뷰포트를 PNG 바이트로 캡처합니다 (QR 등을 알림에 실어 보낼 때)."""
+        import base64
+        self.send("Page.enable")
+        r = self.send("Page.captureScreenshot", format="png")
+        return base64.b64decode(r["data"])
+
     def click_point(self, x: float, y: float):
         """실제 입력과 구분되지 않는 신뢰된 마우스 이벤트를 보냅니다."""
         self.send("Input.dispatchMouseEvent", type="mouseMoved", x=x, y=y)

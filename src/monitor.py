@@ -847,9 +847,10 @@ class ScheduleMonitor:
                     "seats": seat_filter.describe([group]),
                 }
 
-                def on_pay_request(method):
+                def on_pay_request(method, image=None):
                     # QR/카톡 결제요청이 실제로 나간 순간, 결제 마무리를 재촉합니다.
-                    notify_pay_request(self.notif, name, method, pay_info)
+                    # image: QR 화면 캡처(PNG) — 있으면 디코·텔레그램에 실어 보냅니다.
+                    notify_pay_request(self.notif, name, method, pay_info, image=image)
 
                 ok = booker.book(
                     sch, seat_locs,

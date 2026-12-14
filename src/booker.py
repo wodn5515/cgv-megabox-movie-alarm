@@ -837,7 +837,13 @@ def _kakao_handoff(tab, identity: dict,
                      wait=1.5, retries=1):
             _log("카카오페이 QR이 표시되었습니다. 폰으로 스캔해 승인하세요.")
             if on_pay_request:
-                on_pay_request("QR")
+                img = None
+                try:
+                    time.sleep(1.0)  # QR 렌더 완료 대기
+                    img = tab.screenshot()
+                except Exception as e:
+                    _log(f"QR 캡처 실패 - {e}")
+                on_pay_request("QR", image=img)
         else:
             _log("카카오페이 결제 화면입니다 (QR결제/카톡결제를 직접 고르세요).")
         # QR 화면에는 '확인' 버튼이 보이지 않지만, 스캔 후 마무리 클릭이
