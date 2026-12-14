@@ -180,6 +180,18 @@ class ScheduleMonitor:
         self._last_heartbeat = time.time()
 
         while True:
+            # 예매/결제가 진행 중이면(_book_lock 보유, QR 스캔 대기 포함) 그
+            # 스레드가 CGV 탭을 결제창(kakaopay)으로 몰고 가 조회할 cgv.co.kr
+            # 탭이 비므로, 폴링을 멈추고 기다립니다. (안 그러면 결제 내내
+            # "cgv.co.kr 탭이 없습니다"가 매 타겟·매 초 쏟아집니다.)
+            if self._book_lock.locked():
+                if time.time() - getattr(self, "_last_pause_log", 0) >= 10:
+                    now = datetime.now().strftime("%H:%M:%S")
+                    print(f"[{now}] 예매/결제 진행 중 — 조회 일시정지")
+                    self._last_pause_log = time.time()
+                time.sleep(IDLE_SLEEP)
+                continue
+
             # 바퀴 도중 targets가 바뀌어도 안전하도록 스냅샷을 뜹니다.
             targets = list(self.targets)
             polled = False
