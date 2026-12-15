@@ -965,11 +965,12 @@ def _request_kakao_pay(tab, identity: dict, confirm_timeout: int,
     """결제수단 화면에서 카카오페이를 골라 결제요청까지 보냅니다."""
     # 결제수단을 먼저 고릅니다. 수단을 고르면 약관 체크가 초기화되므로
     # 순서를 바꾸면 '전체 약관에 동의해주세요'에서 막힙니다.
-    if not tab.click(_js_pay_method("카카오페이"),
-                     until=("(()=>{const i=document.querySelector("
-                            "'img[alt=\"카카오페이\"]');const li=i?i.closest('li'):null;"
-                            "return li?/active/.test((li.className||'').toString()):false;})()"),
-                     timeout=6):
+    # 결제수단 타일이 목록에서 스크롤 밖이면 좌표 클릭이 씹히므로 el.click.
+    if not _click_until(tab, _js_pay_method("카카오페이"),
+                        ("(()=>{const i=document.querySelector("
+                         "'img[alt=\"카카오페이\"]');const li=i?i.closest('li'):null;"
+                         "return li?/active/.test((li.className||'').toString()):false;})()"),
+                        timeout=6):
         _log("카카오페이를 선택하지 못했습니다.")
         return False
 
@@ -983,7 +984,9 @@ def _request_kakao_pay(tab, identity: dict, confirm_timeout: int,
 
     _dismiss_timer(tab)
     js_on_kakao = f"location.href.includes({json.dumps(KAKAO_HOST)})"
-    if not tab.click(JS_PAY_BTN, until=js_on_kakao, timeout=15):
+    # 하단 고정 '결제하기' 바는 뷰포트 밖이면 좌표 클릭이 씹히므로 el.click
+    # (930행 결제하기와 같은 버튼·같은 이유).
+    if not _click_until(tab, JS_PAY_BTN, js_on_kakao, timeout=15):
         _log("카카오페이 화면으로 넘어가지 못했습니다. 브라우저를 확인하세요.")
         return False
 
