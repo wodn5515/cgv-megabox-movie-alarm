@@ -1104,10 +1104,17 @@ def book(schedule: dict, seat_loc_nos: list[str], movie_filter: str = "",
                 # 맵이 보이자마자 클릭하면 겉도는 경우가 있어 아주 짧게 둡니다.
                 time.sleep(0.15)
                 break
+            # 인원→좌석 전환에 안내 모달이 끼면 '선택' 클릭이 모달에 막힙니다.
+            if (msg := _blocking_alert(tab)):
+                _log(f"좌석맵 진입 안내 — {msg}")
+                _dismiss_alert(tab)
             tab.js_click(_js_open_seat_map())
             tab.wait_for(JS_SEATMAP_OPEN, timeout=3)
         else:
-            _log("좌석 맵을 열지 못했습니다.")
+            found = tab.ev(f"(()=>{{ {_js_open_seat_map()} }})()")
+            why = _blocking_alert(tab) or (
+                "'선택' 버튼 없음" if not found else "클릭해도 맵이 안 열림")
+            _log(f"좌석 맵을 열지 못했습니다 ({why}).")
             return False
 
         # 인원이 2명 이상이면 첫 좌석만 누르면 CGV가 옆자리까지 자동으로
