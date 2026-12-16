@@ -45,6 +45,29 @@ def _start_time(schedule: dict, typ: str) -> str:
     return f"{raw[:2]}:{raw[2:]}" if len(raw) == 4 else raw
 
 
+def _starts_within(schedule: dict, typ: str, hours: float, now=None) -> bool:
+    """오늘 상영이고 시작이 지금부터 hours시간 이내면 True.
+
+    CGV 심야 표기(24:00/25:00)는 timedelta로 다음날로 자연히 넘어갑니다.
+    파싱 실패하면 False(제외하지 않음)로 안전하게 둡니다.
+    """
+    now = now or datetime.now()
+    if typ == "megabox":
+        ymd = schedule.get("playDe", "") or ""
+        hhmm = (schedule.get("playStartTime", "") or "").replace(":", "")
+    else:
+        ymd = schedule.get("scnYmd", "") or ""
+        hhmm = schedule.get("scnsrtTm", "") or ""
+    if ymd != now.strftime("%Y%m%d") or len(hhmm) != 4:
+        return False
+    try:
+        start = (datetime.strptime(ymd, "%Y%m%d")
+                 + timedelta(hours=int(hhmm[:2]), minutes=int(hhmm[2:])))
+    except ValueError:
+        return False
+    return start - now < timedelta(hours=hours)
+
+
 def _is_weekend(ymd: str, holiday: bool) -> bool:
     """토/일 또는 공휴일이면 주말로 봅니다."""
     if holiday:
@@ -570,6 +593,12 @@ class ScheduleMonitor:
             schedules = [
                 s for s in schedules if lo <= _start_time(s, typ) <= hi
             ]
+
+        # 취소표: 오늘이고 상영 시작이 2시간 이내인 회차는 제외합니다.
+        # 지금 출발해도 대개 못 가고, 임박 회차는 예매·알림 가치가 낮습니다.
+        if target.get("mode", "open") == "cancel":
+            schedules = [s for s in schedules
+                         if not _starts_within(s, typ, 2)]
 
         return schedules
 
