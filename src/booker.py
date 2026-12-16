@@ -780,7 +780,8 @@ def _kakao_modal_open(tab) -> bool:
     """))
 
 
-def _wait_and_confirm(tab, timeout: int = DEFAULT_CONFIRM_TIMEOUT) -> bool:
+def _wait_and_confirm(tab, timeout: int = DEFAULT_CONFIRM_TIMEOUT,
+                      abort_check=None) -> bool:
     """폰에서 승인을 마치면 브라우저의 '확인'을 눌러 예매를 마무리합니다.
 
     카톡결제는 폰에서 승인해도 브라우저에서 '확인'을 눌러야 예매가 끝납니다.
@@ -800,6 +801,15 @@ def _wait_and_confirm(tab, timeout: int = DEFAULT_CONFIRM_TIMEOUT) -> bool:
         if KAKAO_HOST not in url:
             _log(f"결제 승인 확인 · 예매 완료 화면으로 이동했습니다 ({url[:60]})")
             return True
+
+        # 결제 완료를 먼저 본 뒤에 확인하므로, 승인된 예매를 끊지 않습니다.
+        if abort_check and abort_check():
+            _log("원격 취소 요청 — 좌석을 풀고 감시로 돌아갑니다.")
+            try:
+                tab.goto(HOME_URL)
+            except Exception as e:
+                _log(f"초기 화면 이동 실패 - {e}")
+            return False
 
         if _kakao_modal_open(tab):
             tab.click(_js_kakao_modal_confirm(), wait=1.0, retries=1)
@@ -821,7 +831,7 @@ def _wait_and_confirm(tab, timeout: int = DEFAULT_CONFIRM_TIMEOUT) -> bool:
 
 def _kakao_handoff(tab, identity: dict,
                    confirm_timeout: int = DEFAULT_CONFIRM_TIMEOUT,
-                   on_pay_request=None) -> bool:
+                   on_pay_request=None, abort_check=None) -> bool:
     """카카오페이 화면에서 승인 수단을 준비하고 멈춥니다.
 
     휴대폰번호·생년월일이 설정돼 있으면 '카톡결제'로 결제요청을 보냅니다.
@@ -849,7 +859,7 @@ def _kakao_handoff(tab, identity: dict,
         # QR 화면에는 '확인' 버튼이 보이지 않지만, 스캔 후 마무리 클릭이
         # 필요한지 확인되지 않았습니다. 같은 대기 루프를 돌립니다.
         # 버튼이 없으면 URL 변화만 감시하므로 무해합니다.
-        return _wait_and_confirm(tab, confirm_timeout)
+        return _wait_and_confirm(tab, confirm_timeout, abort_check)
 
     if not tab.click(js_by_text("카톡결제", tags="button, a, li, span, div"),
                      wait=2.5):
@@ -871,7 +881,7 @@ def _kakao_handoff(tab, identity: dict,
     _log("카카오톡으로 결제요청을 보냈습니다. 카톡에서 승인하세요.")
     if on_pay_request:
         on_pay_request("카톡결제")
-    return _wait_and_confirm(tab, confirm_timeout)
+    return _wait_and_confirm(tab, confirm_timeout, abort_check)
 
 
 # 버튼 innerText가 "21,000원\n결제하기" 처럼 줄바꿈을 포함하므로
@@ -961,7 +971,7 @@ def _to_payment_page(tab) -> bool:
 
 
 def _request_kakao_pay(tab, identity: dict, confirm_timeout: int,
-                       on_pay_request=None) -> bool:
+                       on_pay_request=None, abort_check=None) -> bool:
     """결제수단 화면에서 카카오페이를 골라 결제요청까지 보냅니다."""
     # 결제수단을 먼저 고릅니다. 수단을 고르면 약관 체크가 초기화되므로
     # 순서를 바꾸면 '전체 약관에 동의해주세요'에서 막힙니다.
@@ -991,14 +1001,16 @@ def _request_kakao_pay(tab, identity: dict, confirm_timeout: int,
         return False
 
     time.sleep(1.0)
-    return _kakao_handoff(tab, identity, confirm_timeout, on_pay_request)
+    return _kakao_handoff(tab, identity, confirm_timeout, on_pay_request,
+                          abort_check)
 
 
 def book(schedule: dict, seat_loc_nos: list[str], movie_filter: str = "",
          screen_filter: str = "", count: int | None = None,
          port: int = 9222, pay: bool = False, kakao=None,
          confirm_timeout: int = DEFAULT_CONFIRM_TIMEOUT,
-         on_pay_request=None, stage_timeout: float = 10.0) -> bool:
+         on_pay_request=None, stage_timeout: float = 10.0,
+         abort_check=None) -> bool:
     """예매 화면을 열어 좌석 선택까지 진행합니다. 결제는 하지 않습니다.
 
     schedule: 모니터가 받은 회차 dict (siteNm, scnYmd, scnsrtTm, movNm 등)
@@ -1221,7 +1233,8 @@ def book(schedule: dict, seat_loc_nos: list[str], movie_filter: str = "",
             return "held"   # 선점만 됨 (결제 안 함)
 
         return ("paid" if _request_kakao_pay(
-            tab, kakao_identity(kakao), confirm_timeout, on_pay_request)
+            tab, kakao_identity(kakao), confirm_timeout, on_pay_request,
+            abort_check)
             else "held")
 
     except Exception as e:

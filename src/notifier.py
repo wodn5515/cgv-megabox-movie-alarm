@@ -99,6 +99,62 @@ def _telegram_cfg(notif: dict) -> dict:
     return notif.get("telegram") or {}
 
 
+# QR 알림을 받은 뒤 "안 잡을 표"를 폰에서 바로 흘려보내는 원격 명령어.
+SKIP_WORDS = {"취소", "skip", "x", "pass", "패스", "넘겨", "넘김",
+              "/skip", "/cancel", "/취소"}
+
+
+def _is_skip(update: dict, chat_id, words) -> bool:
+    """getUpdates 항목 하나가 해당 chat에서 온 스킵 명령인지."""
+    msg = update.get("message") or {}
+    if str((msg.get("chat") or {}).get("id")) != str(chat_id):
+        return False
+    return (msg.get("text") or "").strip().lower() in words
+
+
+def make_telegram_abort_check(notif: dict, words=SKIP_WORDS):
+    """QR 전송 후 사용자가 텔레그램으로 '취소'를 보내면 True를 돌려주는 함수.
+
+    텔레그램 설정이 없으면 None(=기능 꺼짐, 동작 변화 없음). 생성 시점의
+    기존 메시지(백로그)는 명령으로 치지 않고, 이후 도착한 것만 봅니다.
+    네트워크 오류는 False로 보아, 원하던 예매를 사고로 날리지 않습니다.
+    """
+    cfg = _telegram_cfg(notif)
+    token, chat_id = cfg.get("bot_token", ""), cfg.get("chat_id", "")
+    if not token or not chat_id:
+        return None
+    api = f"https://api.telegram.org/bot{token}/getUpdates"
+
+    def _poll(offset):
+        params = {"timeout": 0, "allowed_updates": '["message"]'}
+        if offset is not None:
+            params["offset"] = offset
+        r = requests.get(api, params=params, timeout=5)
+        return r.json().get("result", []) if r.status_code == 200 else []
+
+    # 백로그는 첫 호출 때 비웁니다(결제 대기 루프 안 = 좌석 선점 이후). 생성
+    # 시점에 통신하면 느린 망에서 좌석 잡기 전에 지연이 생길 수 있어 피합니다.
+    state = {"offset": None, "primed": False}
+
+    def check() -> bool:
+        try:
+            result = _poll(state["offset"])
+            for u in result:
+                state["offset"] = u["update_id"] + 1
+            if not state["primed"]:
+                state["primed"] = True
+                return False  # 생성 이전/직후 메시지는 명령으로 치지 않음
+            hit = any(_is_skip(u, chat_id, words) for u in result)
+            if hit:
+                check.fired = True  # 호출측(monitor)이 쿨다운 적용에 봅니다.
+            return hit
+        except Exception:
+            return False
+
+    check.fired = False
+    return check
+
+
 def _heartbeat_webhook(notif: dict) -> str:
     """모니터 운영용(하트비트·종료·장애) 채널. 없으면 알림 웹훅으로 폴백."""
     return (
@@ -230,9 +286,9 @@ def notify_pay_request(notif: dict, target_name: str, method: str, info: dict,
     lines.append(f"좌석 선점됨 · 폰에서 {how} 주세요. (미결제 시 곧 풀립니다)")
 
     _send_discord(notif.get("discord_webhook_url", ""), {"content": "\n".join(lines)})
-    send_telegram(_telegram_cfg(notif), "\n".join(
-        l.replace("**", "") for l in lines if l != "@here"
-    ))
+    tg_lines = [l.replace("**", "") for l in lines if l != "@here"]
+    tg_lines.append("⏭️ 안 잡을 표면 이 봇에 '취소'라고 보내면 바로 감시로 돌아갑니다.")
+    send_telegram(_telegram_cfg(notif), "\n".join(tg_lines))
 
     # QR 화면 캡처가 있으면 이미지로도 보내, 폰 하나로(화면공유·스캔 없이)
     # 바로 스캔/승인할 수 있게 한다. 이미지 실패해도 위 텍스트 알림은 이미 나갔다.

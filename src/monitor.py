@@ -100,6 +100,9 @@ class ScheduleMonitor:
         # 결제까지 완료된 타겟. 표를 이미 샀으므로 감시와 자동 예매를
         # 모두 멈춥니다. 선점만 하고 결제하지 않은 경우는 포함하지 않습니다.
         self._booked: set[str] = set()
+        # 폰에서 '취소'로 흘려보낸 회차 key → 이 시각까지 자동예매 보류.
+        # 취소로 좌석을 풀면 다시 '새 자리'로 보여 바로 재예매되는 걸 막습니다.
+        self._skip_until: dict[str, float] = {}
         # 예매는 크롬 탭 하나를 몰기 때문에 동시에 두 건이 돌면 서로를
         # 망칩니다. 날짜가 여러 개면 8/10 예매 중에 8/11이 걸릴 수 있어
         # 한 번에 한 건만 진행하도록 잠금을 둡니다.
@@ -809,6 +812,10 @@ class ScheduleMonitor:
         if once and name in self._booked:
             return
 
+        # 폰에서 '취소'한 회차는 쿨다운 동안 다시 잡지 않습니다.
+        if self._skip_until.get(key, 0) > time.time():
+            return
+
         # 쿨다운은 두지 않습니다. 동시 실행은 아래 잠금이 막고, 좌석은
         # 약 5분이면 만료되므로 실패했으면 바로 다시 시도하는 편이 낫습니다.
         # 이미 다른 예매가 브라우저를 쓰고 있으면 건너뜁니다.
@@ -837,7 +844,10 @@ class ScheduleMonitor:
         def run():
             try:
                 from src import booker
-                from src.notifier import notify_pay_request
+                from src.notifier import (notify_pay_request,
+                                          make_telegram_abort_check)
+                # QR 받은 뒤 폰에서 '취소'를 보내면 4분 대기를 끊고 바로 복귀.
+                abort_check = make_telegram_abort_check(self.notif)
                 typ = target.get("type", "cgv").lower()
                 pay_info = {
                     "date": _pretty_date(sch.get("scnYmd", "")),
@@ -861,6 +871,7 @@ class ScheduleMonitor:
                     # 타겟에 지정된 것만 씁니다. 없으면 QR로 진행합니다.
                     kakao=target.get("kakaopay"),
                     on_pay_request=on_pay_request,
+                    abort_check=abort_check,
                     # 오픈런 대기열을 버티도록 첫 페이지 로드 대기시간을
                     # 늘릴 수 있습니다(기본 10초). 대기열이 이 안에 통과되면
                     # 그대로 예매가 이어집니다.
@@ -874,6 +885,11 @@ class ScheduleMonitor:
                     self._booked.add(name)
                     print(f"  결제 완료 — '{name}' 감시를 중단합니다. "
                           f"다시 감시하려면 재시작하세요.")
+                elif getattr(abort_check, "fired", False):
+                    cd = int(target.get("skip_cooldown_sec") or 1800)
+                    self._skip_until[key] = time.time() + cd
+                    print(f"  원격 취소 — '{name}' 이 회차는 {cd // 60}분간 "
+                          f"자동예매를 보류합니다.")
             except Exception as e:
                 print(f"  자동 예매 실패 - {e}")
             finally:
