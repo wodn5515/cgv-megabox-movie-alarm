@@ -1,3 +1,4 @@
 requests>=2.32.0
 pyyaml>=6.0
 websocket-client
+anthropic>=0.40.0   # 디코 에이전트 LLM 루프 (src/agent.py)

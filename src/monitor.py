@@ -130,6 +130,10 @@ class ScheduleMonitor:
         # 망칩니다. 날짜가 여러 개면 8/10 예매 중에 8/11이 걸릴 수 있어
         # 한 번에 한 건만 진행하도록 잠금을 둡니다.
         self._book_lock = threading.Lock()
+        # 타겟을 바깥(에이전트/디코봇)에서 라이브로 넣고 뺄 때 run 루프의
+        # 스냅샷과 안전하게 겹치도록 잠급니다. set()되면 run 루프가 빠져나갑니다.
+        self._targets_lock = threading.Lock()
+        self._stop = threading.Event()
         # 오픈 감시 커서. 타겟별로 "지금 붙잡고 있는 날짜" 하나입니다.
         self._open_cursor: dict[str, str] = {}
         # 그 날짜를 직전 바퀴에 봤을 때 회차가 있었는지.
@@ -185,6 +189,28 @@ class ScheduleMonitor:
             time.sleep(min_interval - elapsed)
         self._last_request[typ] = time.time()
 
+    def stop(self):
+        """run 루프를 다음 바퀴에 멈춥니다 (프로세스는 유지)."""
+        self._stop.set()
+
+    def add_target(self, target: dict):
+        """감시 타겟을 라이브로 추가합니다. 다음 바퀴부터 반영됩니다."""
+        with self._targets_lock:
+            self.targets.append(target)
+
+    def remove_target(self, name: str) -> bool:
+        """이름으로 타겟을 라이브로 제거합니다."""
+        with self._targets_lock:
+            before = len(self.targets)
+            self.targets[:] = [t for t in self.targets
+                               if t.get("name") != name]
+            return len(self.targets) != before
+
+    def set_targets(self, targets: list):
+        """타겟 목록을 통째로 교체합니다."""
+        with self._targets_lock:
+            self.targets[:] = list(targets)
+
     def run(self):
         n = len(self.targets)
         cgv_count = sum(1 for t in self.targets if t.get("type", "cgv") == "cgv")
@@ -205,7 +231,7 @@ class ScheduleMonitor:
         notify_heartbeat(self.notif, self._build_status())
         self._last_heartbeat = time.time()
 
-        while True:
+        while not self._stop.is_set():
             # 예매/결제가 진행 중이면(_book_lock 보유, QR 스캔 대기 포함) 그
             # 스레드가 CGV 탭을 결제창(kakaopay)으로 몰고 가 조회할 cgv.co.kr
             # 탭이 비므로, 폴링을 멈추고 기다립니다. (안 그러면 결제 내내
@@ -219,7 +245,8 @@ class ScheduleMonitor:
                 continue
 
             # 바퀴 도중 targets가 바뀌어도 안전하도록 스냅샷을 뜹니다.
-            targets = list(self.targets)
+            with self._targets_lock:
+                targets = list(self.targets)
             polled = False
             for target in targets:
                 # 결제까지 끝난 타겟은 더 보지 않습니다.

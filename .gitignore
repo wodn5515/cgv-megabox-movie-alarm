@@ -3,5 +3,7 @@ __pycache__/
 *.pyc
 .claude/
 config.yaml
+targets.json
+.env
 *.log
 .watchdog_alerted
