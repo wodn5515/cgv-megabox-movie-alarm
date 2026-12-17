@@ -132,6 +132,71 @@ def _resolve_one(s: str, today: date) -> list[str]:
     return [_parse_numeric(s, today)]
 
 
+# 자연어 시간대 → [시작, 끝] "HH:MM". 심야는 CGV 표기대로 24:00~26:00 허용.
+_WINDOWS = {
+    "심야": ["22:00", "26:00"], "저녁": ["18:00", "24:00"], "밤": ["20:00", "24:00"],
+    "새벽": ["00:00", "06:00"], "아침": ["06:00", "11:00"], "오전": ["00:00", "12:00"],
+    "오후": ["12:00", "18:00"], "낮": ["11:00", "17:00"],
+}
+_ALLDAY = {"종일", "하루종일", "전체", "전회차", "아무때나", "상관없음", "all"}
+
+
+def _to_hhmm(tok: str) -> str:
+    """'20시'·'8시반'·'20:00'·'8'·'25시' → 'HH:MM' (24h, 심야 26:00까지)."""
+    s = tok.strip().replace(" ", "").replace("시반", "시30분")
+    m = re.fullmatch(r"(\d{1,2})(?::|시)?(\d{1,2})?분?", s)
+    if not m:
+        raise ValueError(tok)
+    h, mi = int(m.group(1)), int(m.group(2) or 0)
+    if not (0 <= h <= 26 and 0 <= mi <= 59):
+        raise ValueError(tok)
+    return f"{h:02d}:{mi:02d}"
+
+
+def _looks_time(tok: str) -> bool:
+    try:
+        _to_hhmm(tok)
+        return True
+    except ValueError:
+        return False
+
+
+def resolve_time_range(spec) -> list[str] | None:
+    """자연어 시간창 → ['HH:MM','HH:MM']. 제약 없음이면 None.
+
+    저녁/밤/심야/오후·'20시 이후'·'20시 이전'·'13:00~24:00'·'20시'(=이후)·
+    ['20:00','24:00'] 지원. 못 읽으면 TargetError.
+    """
+    if spec is None:
+        return None
+    if isinstance(spec, (list, tuple)):
+        if len(spec) == 2:
+            return [_to_hhmm(str(spec[0])), _to_hhmm(str(spec[1]))]
+        if not spec:
+            return None
+        spec = " ".join(str(x) for x in spec)
+    s = str(spec).strip()
+    if not s or s.replace(" ", "") in _ALLDAY or s.lower() == "all":
+        return None
+    key = s.replace(" ", "")
+    for w, rng in _WINDOWS.items():          # 이름창 우선
+        if w in key:
+            return list(rng)
+    m = re.fullmatch(r"(.+?)\s*(?:~|-|–|to|부터|에서)\s*(.+?)\s*(?:까지)?", s)
+    if m and _looks_time(m.group(1)) and _looks_time(m.group(2)):   # A~B
+        return [_to_hhmm(m.group(1)), _to_hhmm(m.group(2))]
+    m = re.fullmatch(r"(.+?)\s*(?:이후|부터|이상)", s)                # 하한만
+    if m and _looks_time(m.group(1)):
+        return [_to_hhmm(m.group(1)), "24:00"]
+    m = re.fullmatch(r"(.+?)\s*(?:이전|까지|이하)", s)                # 상한만
+    if m and _looks_time(m.group(1)):
+        return ["00:00", _to_hhmm(m.group(1))]
+    if _looks_time(s):                       # 단일 시각 = 그 이후
+        return [_to_hhmm(s), "24:00"]
+    raise TargetError(f"'{spec}' 시간을 못 읽었습니다. "
+                      f"예: 저녁, 밤, 심야, 20시 이후, 13:00~24:00")
+
+
 def resolve_dates(spec, today: date | None = None) -> list[str]:
     """자연어/리스트 → 정렬된 중복없는 YYYYMMDD 리스트.
 

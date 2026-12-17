@@ -12,7 +12,8 @@ from __future__ import annotations
 
 from src import cgv_client
 from src.control import MonitorController
-from src.nlu import known_theaters, resolve_dates, resolve_theater
+from src.nlu import (known_theaters, resolve_dates, resolve_theater,
+                     resolve_time_range)
 from src.targets_store import TargetError, TargetStore
 
 
@@ -132,8 +133,18 @@ class AgentTools:
         if theater and not kw.get("site_no"):
             kw["site_no"] = resolve_theater(theater)
         if "dates" in kw:
-            ymds = resolve_dates(kw["dates"])
-            kw["dates"] = ymds or "all"
+            kw["dates"] = resolve_dates(kw["dates"]) or "all"
+        for k in ("weekday", "weekend", "time_range"):   # 자연어 시간창 허용
+            if kw.get(k) is not None:
+                rng = resolve_time_range(kw[k])
+                kw[k] = rng if rng else None
+                if rng is None:
+                    kw.pop(k)
+        time_nl = kw.pop("time", None)                    # 요일 구분 없는 단일 시간창
+        if time_nl and not (kw.get("weekday") or kw.get("weekend")):
+            rng = resolve_time_range(time_nl)
+            if rng:
+                kw["time_range"] = rng
         target = build_target(**kw)
         saved = self.ctl.add_target(target)   # 내부에서 validate
         return {"ok": True, "added": _summarize_target(saved),
@@ -224,9 +235,13 @@ SCHEMAS = [
                 "tickets": {"type": "integer"},
                 "dates": {"description": "all, 또는 자연어(주말, 내일, 금요일), "
                                          "또는 {from,to}, 또는 [YYYYMMDD...]"},
-                "weekday": {"type": "array", "items": {"type": "string"},
-                            "description": "평일 시간창 [lo,hi], 예 [\"20:00\",\"24:00\"]"},
-                "weekend": {"type": "array", "items": {"type": "string"}},
+                "time": {"type": "string",
+                         "description": "요일 구분 없는 시간창(자연어): 저녁, 밤, "
+                                        "심야, 20시 이후, 13:00~24:00. 평일/주말 "
+                                        "다르면 이건 비우고 weekday/weekend 사용"},
+                "weekday": {"description": "평일 시간창 — [lo,hi] 또는 자연어"
+                                           "(저녁, 20시 이후). 예 [\"20:00\",\"24:00\"]"},
+                "weekend": {"description": "주말·공휴일 시간창 — [lo,hi] 또는 자연어"},
                 "auto_book": {"type": "boolean"},
                 "auto_pay": {"type": "boolean"},
             },

@@ -17,7 +17,7 @@ from src.agent import MonitorAgent
 from src.agent_tools import AgentTools
 from src.control import MonitorController
 from src.monitor import ScheduleMonitor
-from src.nlu import resolve_dates, resolve_theater
+from src.nlu import resolve_dates, resolve_theater, resolve_time_range
 from src.targets_store import TargetError, TargetStore
 
 
@@ -116,6 +116,17 @@ def test_agent_tools():
         assert tgt["seats"]["rows"] == ["G", "H"]
         assert tgt["time_rules"]["weekday"] == ["20:00", "24:00"]
         assert isinstance(tgt["dates"], list) and len(tgt["dates"]) == 2  # 주말→2일
+        # 자연어 시간창: time="저녁" → time_range (요일 구분 없음)
+        t.add_monitor(name="저녁감시", theater="강남", movie="듄",
+                      mode="cancel", time="저녁")
+        tgt2 = next(x for x in t.store.list() if x["name"] == "저녁감시")
+        assert tgt2["time_range"] == ["18:00", "24:00"]
+        assert "time" not in tgt2 and "time_rules" not in tgt2
+        # weekday 자연어도 time_rules 로
+        t.add_monitor(name="평일밤", theater="강남", movie="듄",
+                      mode="cancel", weekday="20시 이후")
+        tgt3 = next(x for x in t.store.list() if x["name"] == "평일밤")
+        assert tgt3["time_rules"]["weekday"] == ["20:00", "24:00"]
         # 상태 요약에 사람이 읽을 summary 가 들어감
         st = t.monitoring_status()
         assert st["target_count"] >= 1 and "summary" in st["targets"][0]
@@ -167,6 +178,30 @@ def test_nlu():
     print("  test_nlu PASS")
 
 
+def test_nlu_time():
+    rt = resolve_time_range
+    assert rt("저녁") == ["18:00", "24:00"]
+    assert rt("밤") == ["20:00", "24:00"]
+    assert rt("심야") == ["22:00", "26:00"]
+    assert rt("오후") == ["12:00", "18:00"]
+    assert rt("20시 이후") == ["20:00", "24:00"]
+    assert rt("20시부터") == ["20:00", "24:00"]
+    assert rt("20시 이전") == ["00:00", "20:00"]
+    assert rt("13:00~24:00") == ["13:00", "24:00"]
+    assert rt("13시부터 24시까지") == ["13:00", "24:00"]
+    assert rt("8시반") == ["08:30", "24:00"]      # 단일=이후, 반=30분
+    assert rt("20시") == ["20:00", "24:00"]
+    assert rt(["20:00", "24:00"]) == ["20:00", "24:00"]
+    assert rt("아무때나") is None and rt("") is None and rt(None) is None
+    for bad in ("헛소리", "99시"):
+        try:
+            rt(bad)
+            assert False, f"{bad} 통과하면 안 됨"
+        except TargetError:
+            pass
+    print("  test_nlu_time PASS")
+
+
 def test_agent_loop():
     with tempfile.TemporaryDirectory() as d:
         tools, _ = _tools(d)
@@ -202,6 +237,7 @@ if __name__ == "__main__":
     test_target_store()
     test_monitor_live_mutation()
     test_nlu()
+    test_nlu_time()
     test_agent_tools()
     test_agent_loop()
     print("ALL PASS")
