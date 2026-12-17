@@ -49,6 +49,16 @@ def resolve_theater(name: str) -> str:
                       f"4자리 site_no 로 알려주세요.")
 
 
+def find_theaters(query: str) -> list[dict]:
+    """극장명 일부로 후보를 찾습니다([{site_no, name}]). 확정은 resolve_theater."""
+    key = (query or "").replace(" ", "")
+    if not key:
+        return []
+    hits = {code for nm, code in _NAME2CODE.items() if key in nm or nm in key}
+    hits |= {code for alias, code in ALIASES.items() if key in alias}
+    return [{"site_no": c, "name": SITES.get(c, c)} for c in sorted(hits)]
+
+
 _WD = {"월": 0, "화": 1, "수": 2, "목": 3, "금": 4, "토": 5, "일": 6}
 _REL = {"오늘": 0, "금일": 0, "내일": 1, "낼": 1, "모레": 2, "내일모레": 2, "글피": 3}
 

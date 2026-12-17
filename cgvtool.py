@@ -20,8 +20,11 @@ import urllib.error
 import urllib.request
 
 PORT = os.environ.get("CGVD_PORT", "8787")
-TOOLS = ("search_showtimes", "list_targets", "add_monitor", "remove_monitor",
-         "start_monitoring", "stop_monitoring", "monitoring_status")
+TOOLS = ("search_showtimes", "find_theater", "list_targets", "get_target",
+         "add_monitor", "update_monitor", "remove_monitor",
+         "pause_target", "resume_target",
+         "start_monitoring", "stop_monitoring", "restart_monitoring",
+         "monitoring_status")
 
 
 def parse(pairs):

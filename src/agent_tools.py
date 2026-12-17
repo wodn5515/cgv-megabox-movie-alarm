@@ -12,8 +12,8 @@ from __future__ import annotations
 
 from src import cgv_client
 from src.control import MonitorController
-from src.nlu import (known_theaters, resolve_dates, resolve_theater,
-                     resolve_time_range)
+from src.nlu import (find_theaters, known_theaters, resolve_dates,
+                     resolve_theater, resolve_time_range)
 from src.targets_store import TargetError, TargetStore
 
 
@@ -40,12 +40,15 @@ def _summarize_target(t: dict) -> dict:
     bits = [t.get("screen_filter"), t.get("movie_filter"), _fmt_dates(t.get("dates"))]
     if seats.get("min_consecutive"):
         bits.append(f"{seats['min_consecutive']}연석")
-    return {
+    out = {
         "name": t.get("name"),
         "mode": mode,
         "site_no": t.get("site_no"),
         "summary": " · ".join(str(b) for b in bits if b),
     }
+    if t.get("enabled", True) is False:
+        out["paused"] = True
+    return out
 
 
 def build_target(name: str, site_no: str, movie: str, *,
@@ -86,6 +89,56 @@ def build_target(name: str, site_no: str, movie: str, *,
     return target
 
 
+def _patch_from_inputs(kw: dict) -> dict:
+    """친숙한 입력(add_monitor 와 같은 이름)을 저장 스키마 부분 patch 로.
+
+    준 필드만 담는다. 이름 매핑은 build_target 과 같다(movie→movie_filter,
+    weekday/weekend→time_rules). 중첩 dict(time_rules·seats)의 '나머지 보존'은
+    호출부(update_monitor)가 기존과 병합해 처리한다.
+    """
+    patch: dict = {}
+    if kw.get("theater") and not kw.get("site_no"):
+        patch["site_no"] = resolve_theater(kw["theater"])
+    if kw.get("site_no"):
+        patch["site_no"] = kw["site_no"]
+    if kw.get("movie") is not None:
+        patch["movie_filter"] = kw["movie"]
+    if kw.get("screen") is not None:
+        patch["screen_filter"] = kw["screen"]
+    if kw.get("mode") is not None:
+        patch["mode"] = kw["mode"]
+    if kw.get("dates") is not None:
+        patch["dates"] = resolve_dates(kw["dates"]) or "all"
+    for b in ("auto_book", "auto_pay", "tickets"):
+        if kw.get(b) is not None:
+            patch[b] = kw[b]
+    seats = {}
+    if kw.get("rows") is not None:
+        seats["rows"] = kw["rows"]
+    if kw.get("seat_no") is not None:
+        seats["seat_no"] = kw["seat_no"]
+    if kw.get("min_consecutive") is not None:
+        seats["min_consecutive"] = kw["min_consecutive"]
+    if seats:
+        patch["seats"] = seats
+    wd = resolve_time_range(kw["weekday"]) if kw.get("weekday") is not None else None
+    we = resolve_time_range(kw["weekend"]) if kw.get("weekend") is not None else None
+    if wd or we:
+        rules = {}
+        if wd:
+            rules["weekday"] = wd
+        if we:
+            rules["weekend"] = we
+        patch["time_rules"] = rules
+        patch["time_range"] = None            # 요일별로 바꾸면 단일 시간창은 비움
+    elif kw.get("time") is not None:
+        rng = resolve_time_range(kw["time"])
+        if rng:
+            patch["time_range"] = rng
+            patch["time_rules"] = None         # 단일로 바꾸면 요일별 규칙은 비움
+    return patch
+
+
 class AgentTools:
     def __init__(self, controller: MonitorController, store: TargetStore,
                  fetch_schedule=cgv_client.fetch_schedule):
@@ -121,9 +174,21 @@ class AgentTools:
             })
         return {"site_no": site_no, "date": ymd, "count": len(rows), "showtimes": rows}
 
+    def find_theater(self, query: str) -> dict:
+        """극장명 일부로 CGV 극장 코드 후보를 찾습니다(add_monitor 전 확인용)."""
+        hits = find_theaters(query)
+        return {"query": query, "count": len(hits), "theaters": hits}
+
     # ---- 타겟 CRUD ----
     def list_targets(self) -> list[dict]:
         return [_summarize_target(t) for t in self.store.list()]
+
+    def get_target(self, name: str) -> dict:
+        """타겟 하나의 전체 설정(시간창·좌석·날짜 등)을 그대로 돌려줍니다."""
+        t = self.store.get(name)
+        if not t:
+            return {"error": f"'{name}' 가 없습니다"}
+        return {"target": t, "summary": _summarize_target(t)}
 
     def add_monitor(self, theater: str = "", **kw) -> dict:
         """감시 타겟을 만들어 저장하고, 모니터가 켜져 있으면 라이브로 넣습니다.
@@ -150,11 +215,44 @@ class AgentTools:
         return {"ok": True, "added": _summarize_target(saved),
                 "running": self.ctl.is_running()}
 
+    def update_monitor(self, name: str, **kw) -> dict:
+        """기존 타겟의 일부 필드만 고칩니다. 라이브(재시작 없이) 반영됩니다.
+
+        시간만 바꿀 때 특히 유용: time(단일 시간창) 또는 weekday/weekend(요일별).
+        그 밖에 dates·극장·screen·movie·좌석·tickets·auto_book/pay 도 가능.
+        """
+        cur = self.store.get(name)
+        if not cur:
+            return {"error": f"'{name}' 가 없습니다"}
+        patch = _patch_from_inputs(kw)
+        if not patch:
+            return {"error": "바꿀 내용이 없습니다. (time/weekday/weekend/dates 등)"}
+        for key in ("time_rules", "seats"):   # 부분 수정이 나머지를 지우지 않게 병합
+            if patch.get(key) and cur.get(key):
+                patch[key] = {**cur[key], **patch[key]}
+        updated = self.ctl.update_target(name, patch)
+        return {"ok": True, "updated": _summarize_target(updated),
+                "running": self.ctl.is_running()}
+
     def remove_monitor(self, name: str) -> dict:
         removed = self.ctl.remove_target(name)
         return {"ok": removed,
                 "message": f"'{name}' 제거됨" if removed
                 else f"'{name}' 가 없습니다"}
+
+    def pause_target(self, name: str) -> dict:
+        """타겟을 지우지 않고 잠깐 끕니다(설정 유지, 재개 가능)."""
+        if not self.store.get(name):
+            return {"error": f"'{name}' 가 없습니다"}
+        self.ctl.set_enabled(name, False)
+        return {"ok": True, "paused": name}
+
+    def resume_target(self, name: str) -> dict:
+        """일시정지한 타겟을 다시 켭니다."""
+        if not self.store.get(name):
+            return {"error": f"'{name}' 가 없습니다"}
+        self.ctl.set_enabled(name, True)
+        return {"ok": True, "resumed": name}
 
     # ---- 모니터 on/off ----
     def start_monitoring(self) -> dict:
@@ -166,6 +264,11 @@ class AgentTools:
         stopped = self.ctl.stop()
         return {"ok": True, "stopped": stopped,
                 "message": "감시 중지" if stopped else "돌고 있지 않았음"}
+
+    def restart_monitoring(self) -> dict:
+        """모니터를 멈췄다 다시 켭니다(상태 초기화). 설정 꼬였을 때용."""
+        self.ctl.restart()
+        return {"ok": True, "message": "재시작됨", "running": self.ctl.is_running()}
 
     def monitoring_status(self) -> dict:
         targets = [_summarize_target(t) for t in self.store.list()]
@@ -270,6 +373,79 @@ SCHEMAS = [
     {
         "name": "monitoring_status",
         "description": "모니터가 돌고 있는지와 타겟 수를 돌려준다.",
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "find_theater",
+        "description": "극장명 일부로 CGV 극장 코드 후보를 찾는다. 극장명이 "
+                       "모호할 때 add_monitor 전에 확인용으로 쓴다.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"query": {"type": "string", "description": "예: 용산, 강남"}},
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "get_target",
+        "description": "타겟 하나의 전체 설정(시간창·좌석·날짜 등)을 보여준다. "
+                       "수정 전에 지금 값이 뭔지 확인할 때.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        },
+    },
+    {
+        "name": "update_monitor",
+        "description": "기존 감시 타겟의 일부만 수정한다(재시작 없이 라이브 반영). "
+                       "시간만 바꿀 때 쓴다: time(단일 시간창) 또는 weekday/weekend. "
+                       "name 은 필수, 바꿀 필드만 준다. 준 요일만 바뀌고 나머지는 유지.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "time": {"type": "string",
+                         "description": "요일 구분 없는 시간창(자연어): 저녁, 밤, "
+                                        "20시 이후, 13:00~24:00"},
+                "weekday": {"description": "평일 시간창 — [lo,hi] 또는 자연어"},
+                "weekend": {"description": "주말·공휴일 시간창 — [lo,hi] 또는 자연어"},
+                "dates": {"description": "all, 자연어(주말/내일/금요일), {from,to}, [YYYYMMDD...]"},
+                "theater": {"type": "string", "description": "극장 바꿀 때 극장명"},
+                "site_no": {"type": "string"},
+                "screen": {"type": "string"},
+                "movie": {"type": "string", "description": "movie_filter 키워드"},
+                "rows": {"type": "array", "items": {"type": "string"}},
+                "seat_no": {"type": "array", "items": {"type": "integer"}},
+                "min_consecutive": {"type": "integer"},
+                "tickets": {"type": "integer"},
+                "auto_book": {"type": "boolean"},
+                "auto_pay": {"type": "boolean"},
+            },
+            "required": ["name"],
+        },
+    },
+    {
+        "name": "pause_target",
+        "description": "타겟을 지우지 않고 잠깐 끈다(설정 유지). 다시 켜려면 resume_target.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        },
+    },
+    {
+        "name": "resume_target",
+        "description": "일시정지(pause_target)한 타겟을 다시 켠다.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        },
+    },
+    {
+        "name": "restart_monitoring",
+        "description": "모니터를 멈췄다 다시 켠다(상태 초기화). 보통은 필요 없고 "
+                       "설정이 꼬였거나 데몬이 이상할 때만.",
         "input_schema": {"type": "object", "properties": {}},
     },
 ]

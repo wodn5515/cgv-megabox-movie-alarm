@@ -42,7 +42,8 @@ class MonitorController:
             if self._thread and self._thread.is_alive():
                 return False
             cfg = {
-                "targets": self._store.list(),
+                "targets": [t for t in self._store.list()
+                            if t.get("enabled", True)],   # 일시정지(pause)된 건 제외
                 "notifications": self._notif,
                 "max_requests_per_minute": self._max_rpm,
             }
@@ -100,5 +101,20 @@ class MonitorController:
         with self._lock:
             if self._monitor:
                 self._monitor.remove_target(name)
-                self._monitor.add_target(dict(updated))
+                if updated.get("enabled", True):
+                    self._monitor.add_target(dict(updated))
+        return updated
+
+    def set_enabled(self, name: str, enabled: bool) -> dict:
+        """타겟을 일시정지/재개합니다(enabled 플래그 저장 + 라이브 반영).
+
+        끄면 돌아가는 모니터에서 바로 빼고, 켜면 다시 넣습니다. 재시작 후에도
+        start() 가 꺼진 타겟을 걸러 유지됩니다.
+        """
+        updated = self._store.update(name, {"enabled": enabled})
+        with self._lock:
+            if self._monitor:
+                self._monitor.remove_target(name)
+                if enabled:
+                    self._monitor.add_target(dict(updated))
         return updated
