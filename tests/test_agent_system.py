@@ -132,9 +132,15 @@ def test_agent_tools():
 
 def test_nlu():
     t = date(2026, 12, 17)                           # 목요일
-    assert resolve_theater("용산") == "0013"
-    assert resolve_theater("천호") == "0199"
-    assert resolve_theater("0040") == "0040"         # 4자리는 그대로
+    assert resolve_theater("용산") == "0013"          # 별칭(모호성 못박음)
+    assert resolve_theater("천호") == "0199"          # 정식명 완전일치
+    assert resolve_theater("강남") == "0056"          # 전체맵에서
+    assert resolve_theater("0040") == "0040"         # 코드는 그대로
+    try:                                             # 여러 극장에 걸리면 되물음
+        resolve_theater("씨네드쉐프")
+        assert False, "모호한데 통과"
+    except TargetError:
+        pass
     assert resolve_dates("오늘", t) == ["20261217"]
     assert resolve_dates("내일", t) == ["20261218"]
     assert resolve_dates("주말", t) == ["20261219", "20261220"]

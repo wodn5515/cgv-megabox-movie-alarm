@@ -2,7 +2,8 @@
 
 디코에서 유저가 "용산 내일 저녁" 처럼 말하면 에이전트 툴(src/agent_tools.py)이
 이걸로 site_no("0013")와 ["20261218"]로 바꿉니다. 네트워크 없는 순수 함수라
-오프라인에서 그대로 테스트됩니다. 모르는 극장은 THEATERS 에 한 줄 추가하면 됩니다.
+오프라인에서 그대로 테스트됩니다. 극장맵(src/theaters_data.py)은
+scripts/collect_theaters.py 로 재생성합니다(신규 개관 반영).
 """
 from __future__ import annotations
 
@@ -11,40 +12,45 @@ from calendar import monthrange
 from datetime import date, datetime, timedelta
 
 from src.targets_store import TargetError
+from src.theaters_data import SITES   # {siteNo: 극장명}, scripts/collect_theaters.py 생성
 
-# 극장명 → CGV site_no. config.yaml 에서 확인된 코드. 새 극장은 여기 한 줄 추가.
-# shortcut: 5곳만 수록. 전체 극장 코드는 모니터 정지 후 1회 수집해 채우면 됨
-#           (가동 중 수동 CGV 호출은 429 유발이라 금지).
-THEATERS = {
-    "0013": ("용산", "용아맥", "용산아이파크몰", "용산아이맥스"),
-    "0199": ("천호",),
-    "0074": ("왕십리",),
-    "0040": ("압구정",),
-    "0059": ("영등포", "영등포타임스퀘어"),
+# 흔한 별칭/약칭 → site_no. 부분일치가 여러 극장에 걸리는 이름(용산=용산아이파크몰
+# vs 씨네드쉐프 용산)은 여기서 의도를 못박는다. 새 극장은 collect_theaters.py 재실행.
+ALIASES = {
+    "용산": "0013", "용아맥": "0013", "용산아이맥스": "0013",
+    "센텀": "0089", "영등포": "0059",
 }
-_ALIAS = {a.replace(" ", ""): code for code, names in THEATERS.items() for a in names}
-
-_WD = {"월": 0, "화": 1, "수": 2, "목": 3, "금": 4, "토": 5, "일": 6}
-_REL = {"오늘": 0, "금일": 0, "내일": 1, "낼": 1, "모레": 2, "내일모레": 2, "글피": 3}
+_NAME2CODE = {nm.replace(" ", ""): code for code, nm in SITES.items()}
 
 
 def known_theaters() -> str:
-    return ", ".join(names[0] for names in THEATERS.values())
+    return f"전국 CGV {len(SITES)}곳 (예: 용산, 강남, 왕십리, 센텀시티, 해운대 …)"
 
 
 def resolve_theater(name: str) -> str:
-    """극장명/별칭 → site_no. 4자리 숫자는 그대로 통과. 모르면 TargetError."""
+    """극장명/별칭 → site_no. 코드면 그대로. 모르거나 모호하면 TargetError."""
     s = (name or "").strip()
-    if s.isdigit() and len(s) == 4:
+    if s in SITES:
         return s
+    if re.fullmatch(r"[A-Za-z0-9]{4}", s):          # 4자리 코드 (0013, P013) 통과
+        return s.upper() if s.upper() in SITES else s
     key = s.replace(" ", "")
-    if key in _ALIAS:
-        return _ALIAS[key]
-    for alias, code in _ALIAS.items():   # "용산cgv" 같은 부분일치
-        if alias in key or key in alias:
-            return code
-    raise TargetError(f"'{name}' 극장 코드를 모릅니다. 아는 극장: {known_theaters()}. "
-                      f"또는 4자리 site_no 로 알려주세요.")
+    if key in ALIASES:
+        return ALIASES[key]
+    if key in _NAME2CODE:                            # 정식명 완전일치
+        return _NAME2CODE[key]
+    hits = {code for nm, code in _NAME2CODE.items() if key and (key in nm or nm in key)}
+    if len(hits) == 1:
+        return hits.pop()
+    if len(hits) > 1:
+        names = ", ".join(f"{SITES[c]}({c})" for c in sorted(hits))
+        raise TargetError(f"'{name}' 은(는) 여러 극장에 걸립니다: {names}. 더 정확히 알려주세요.")
+    raise TargetError(f"'{name}' 극장을 못 찾았습니다. 정확한 극장명이나 "
+                      f"4자리 site_no 로 알려주세요.")
+
+
+_WD = {"월": 0, "화": 1, "수": 2, "목": 3, "금": 4, "토": 5, "일": 6}
+_REL = {"오늘": 0, "금일": 0, "내일": 1, "낼": 1, "모레": 2, "내일모레": 2, "글피": 3}
 
 
 def _fmt(d: date) -> str:
