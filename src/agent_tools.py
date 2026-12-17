@@ -51,6 +51,19 @@ def _summarize_target(t: dict) -> dict:
     return out
 
 
+_UNSET = object()          # "안 줌" 과 "null(제한없음)" 을 구분하는 센티넬
+_NO_LIMIT = {"없음", "제한없음", "무제한", "상관없음", "무", "none", "full"}
+
+
+def _resolve_next_off(v):
+    """weekend_next_off 값: None/'제한없음' → None(심야 끝까지), 아니면 시간창."""
+    if v is None:
+        return None
+    if isinstance(v, str) and v.strip() in _NO_LIMIT:
+        return None
+    return resolve_time_range(v)
+
+
 def build_target(name: str, site_no: str, movie: str, *,
                  screen: str = "IMAX", mode: str = "cancel",
                  rows: list[str] | None = None,
@@ -59,6 +72,7 @@ def build_target(name: str, site_no: str, movie: str, *,
                  dates="all", weekday: list[str] | None = None,
                  weekend: list[str] | None = None,
                  time_range: list[str] | None = None,
+                 weekend_next_off=_UNSET,
                  auto_book: bool = True, auto_pay: bool = True,
                  auto_book_once: bool = False, pay_timeout_sec: int = 240,
                  repeat_alert_sec: int = 60, type: str = "cgv") -> dict:
@@ -78,12 +92,15 @@ def build_target(name: str, site_no: str, movie: str, *,
             "seat_no": seat_no or [],
             "min_consecutive": min_consecutive,
         }
-    if weekday or weekend:
-        target["time_rules"] = {}
+    if weekday or weekend or weekend_next_off is not _UNSET:
+        rules: dict = {}
         if weekday:
-            target["time_rules"]["weekday"] = weekday
+            rules["weekday"] = weekday
         if weekend:
-            target["time_rules"]["weekend"] = weekend
+            rules["weekend"] = weekend
+        if weekend_next_off is not _UNSET:
+            rules["weekend_next_off"] = weekend_next_off
+        target["time_rules"] = rules
     elif time_range:
         target["time_range"] = time_range
     return target
@@ -136,6 +153,12 @@ def _patch_from_inputs(kw: dict) -> dict:
         if rng:
             patch["time_range"] = rng
             patch["time_rules"] = None         # 단일로 바꾸면 요일별 규칙은 비움
+    if "weekend_next_off" in kw:               # 휴일 전날 규칙(null=제한없음)
+        rules = patch.get("time_rules")
+        rules = dict(rules) if isinstance(rules, dict) else {}
+        rules["weekend_next_off"] = _resolve_next_off(kw["weekend_next_off"])
+        patch["time_rules"] = rules
+        patch["time_range"] = None
     return patch
 
 
@@ -205,6 +228,8 @@ class AgentTools:
                 kw[k] = rng if rng else None
                 if rng is None:
                     kw.pop(k)
+        if "weekend_next_off" in kw:                      # null/'제한없음' 허용
+            kw["weekend_next_off"] = _resolve_next_off(kw["weekend_next_off"])
         time_nl = kw.pop("time", None)                    # 요일 구분 없는 단일 시간창
         if time_nl and not (kw.get("weekday") or kw.get("weekend")):
             rng = resolve_time_range(time_nl)
@@ -345,6 +370,9 @@ SCHEMAS = [
                 "weekday": {"description": "평일 시간창 — [lo,hi] 또는 자연어"
                                            "(저녁, 20시 이후). 예 [\"20:00\",\"24:00\"]"},
                 "weekend": {"description": "주말·공휴일 시간창 — [lo,hi] 또는 자연어"},
+                "weekend_next_off": {"description": "'다음날도 쉬는 날'인 주말·공휴일 "
+                                     "시간창 — [lo,hi] 또는 자연어. null/\"제한없음\" "
+                                     "이면 시간 제한 없음(심야 끝까지)"},
                 "auto_book": {"type": "boolean"},
                 "auto_pay": {"type": "boolean"},
             },
@@ -409,6 +437,8 @@ SCHEMAS = [
                                         "20시 이후, 13:00~24:00"},
                 "weekday": {"description": "평일 시간창 — [lo,hi] 또는 자연어"},
                 "weekend": {"description": "주말·공휴일 시간창 — [lo,hi] 또는 자연어"},
+                "weekend_next_off": {"description": "'다음날도 쉬는 날'인 주말·공휴일 "
+                                     "시간창 — [lo,hi]/자연어, null/\"제한없음\"=심야 끝까지"},
                 "dates": {"description": "all, 자연어(주말/내일/금요일), {from,to}, [YYYYMMDD...]"},
                 "theater": {"type": "string", "description": "극장 바꿀 때 극장명"},
                 "site_no": {"type": "string"},
