@@ -287,7 +287,8 @@ def notify_pay_request(notif: dict, target_name: str, method: str, info: dict,
 
     _send_discord(notif.get("discord_webhook_url", ""), {"content": "\n".join(lines)})
     tg_lines = [l.replace("**", "") for l in lines if l != "@here"]
-    tg_lines.append("⏭️ 안 잡을 표면 이 봇에 '취소'라고 보내면 바로 감시로 돌아갑니다.")
+    tg_lines.append("⏭️ 안 잡을 표면 여기 '/취소' 라고 보내면 바로 감시로 돌아갑니다. "
+                    "(그룹에선 슬래시 '/취소' 만 봇에 전달됩니다)")
     send_telegram(_telegram_cfg(notif), "\n".join(tg_lines))
 
     # QR 화면 캡처가 있으면 이미지로도 보내, 폰 하나로(화면공유·스캔 없이)
