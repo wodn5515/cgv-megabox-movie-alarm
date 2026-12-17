@@ -111,6 +111,8 @@ class ScheduleMonitor:
         # Discord / 텔레그램 설정 (notifier가 채널별로 알아서 발송)
         self.notif = config.get("notifications", {}) or {}
         self._opened: dict[str, bool] = {}
+        # 상영일 목록에서 본 공휴일(YYYYMMDD). 다음날이 쉬는 날인지 판단하는 데 씁니다.
+        self._holidays: set[str] = set()
         # 취소표 모드에서 회차별로 마지막에 본 빈자리 (좌석 라벨 집합 / 잔여 수)
         self._free_seats: dict[str, set[str]] = {}
         self._free_count: dict[str, int] = {}
@@ -306,6 +308,10 @@ class ScheduleMonitor:
                 for key, ko in (("weekday", "평일"), ("weekend", "주말"))
                 if (r := rules.get(key)) and len(r) >= 2
             ]
+            if "weekend_next_off" in rules:
+                r = rules["weekend_next_off"]
+                bits.append("휴일전날=" + (f"{r[0]}~{r[1]}" if r and len(r) >= 2
+                                         else "제한없음"))
             if bits:
                 desc += " | " + " ".join(bits)
         elif (tr := t.get("time_range")) and len(tr) >= 2:
@@ -399,6 +405,7 @@ class ScheduleMonitor:
 
         days = self._screening_dates(target["site_no"])
         holiday = {d["scnYmd"]: d.get("hldyYn") == "Y" for d in days}
+        self._holidays.update(d for d, h in holiday.items() if h)
 
         if spec is None or spec == "all":
             wanted = [d["scnYmd"] for d in days]
@@ -423,17 +430,31 @@ class ScheduleMonitor:
 
         return [(d, holiday.get(d, False)) for d in wanted]
 
-    @staticmethod
-    def _time_range_for(target: dict, ymd: str, holiday: bool):
+    def _is_day_off(self, ymd: str) -> bool:
+        """토/일이거나 (상영일 목록에서 확인된) 공휴일이면 쉬는 날입니다."""
+        return _is_weekend(ymd, ymd in self._holidays)
+
+    def _time_range_for(self, target: dict, ymd: str, holiday: bool):
         """그 날짜에 적용할 시간대 조건을 고릅니다.
 
         time_rules가 있으면 평일/주말로 나눠 적용하고,
         해당 요일 규칙이 없으면 시간 제한 없이 봅니다.
+
+        주말·공휴일 중 \"다음날도 쉬는 날\"에는 weekend_next_off 규칙이
+        있으면 그걸 씁니다 (값이 null 이면 시간 제한 없음 = 심야 끝까지).
         """
         rules = target.get("time_rules")
         if rules:
-            key = "weekend" if _is_weekend(ymd, holiday) else "weekday"
-            return rules.get(key)
+            if _is_weekend(ymd, holiday):
+                try:
+                    nxt = (datetime.strptime(ymd, "%Y%m%d")
+                           + timedelta(days=1)).strftime("%Y%m%d")
+                except ValueError:
+                    nxt = ""
+                if nxt and "weekend_next_off" in rules and self._is_day_off(nxt):
+                    return rules["weekend_next_off"]
+                return rules.get("weekend")
+            return rules.get("weekday")
         return target.get("time_range")
 
     def _poll(self, target: dict):
