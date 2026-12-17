@@ -12,12 +12,39 @@ from __future__ import annotations
 
 from src import cgv_client
 from src.control import MonitorController
+from src.nlu import known_theaters, resolve_dates, resolve_theater
 from src.targets_store import TargetError, TargetStore
 
 
 def _fmt_time(raw: str) -> str:
     """CGV scnsrtTm('2225') → '22:25'. 심야 24:00/25:00 표기는 그대로 둡니다."""
     return f"{raw[:2]}:{raw[2:]}" if len(raw) == 4 else raw
+
+
+def _fmt_dates(dates) -> str:
+    """dates 필드를 사람이 읽을 한 조각으로."""
+    if not dates or dates == "all":
+        return "전체"
+    if isinstance(dates, dict):
+        return f"{dates.get('from', '?')}~{dates.get('to', '?')}"
+    if isinstance(dates, (list, tuple)):
+        return ",".join(str(d) for d in dates) if len(dates) <= 4 else f"{len(dates)}일"
+    return str(dates)
+
+
+def _summarize_target(t: dict) -> dict:
+    """타겟 dict → 디코에 그대로 보여줄 수 있는 요약."""
+    mode = {"cancel": "취소표", "open": "오픈런"}.get(t.get("mode"), t.get("mode"))
+    seats = t.get("seats") or {}
+    bits = [t.get("screen_filter"), t.get("movie_filter"), _fmt_dates(t.get("dates"))]
+    if seats.get("min_consecutive"):
+        bits.append(f"{seats['min_consecutive']}연석")
+    return {
+        "name": t.get("name"),
+        "mode": mode,
+        "site_no": t.get("site_no"),
+        "summary": " · ".join(str(b) for b in bits if b),
+    }
 
 
 def build_target(name: str, site_no: str, movie: str, *,
@@ -66,11 +93,21 @@ class AgentTools:
         self._fetch = fetch_schedule
 
     # ---- 조회 ----
-    def search_showtimes(self, site_no: str, date: str,
-                         movie: str = "", screen: str = "") -> list[dict]:
-        """극장·날짜의 회차를 조회해 (영화/상영관/시간/잔여)로 간추립니다."""
+    def search_showtimes(self, date: str, site_no: str = "", theater: str = "",
+                         movie: str = "", screen: str = "") -> dict:
+        """극장·날짜의 회차를 조회해 (영화/상영관/시간/잔여)로 간추립니다.
+
+        극장은 site_no(0013) 또는 theater("용산") 중 아무거나, 날짜는
+        자연어("내일")도 됩니다. 여러 날이 나오면 첫 날짜를 조회합니다.
+        """
+        if not site_no:
+            site_no = resolve_theater(theater)
+        ymds = resolve_dates(date)
+        if not ymds:
+            raise TargetError(f"'{date}' 는 특정 날짜가 아닙니다. 예: 내일, 금요일, 1220")
+        ymd = ymds[0]
         rows = []
-        for s in self._fetch(site_no, date):
+        for s in self._fetch(site_no, ymd):
             mv, sc = s.get("movNm", ""), s.get("scnsNm", "")
             if movie and movie.upper() not in mv.upper():
                 continue
@@ -81,20 +118,25 @@ class AgentTools:
                 "screen": sc, "movie": mv,
                 "free": s.get("frSeatCnt"), "total": s.get("stcnt"),
             })
-        return rows
+        return {"site_no": site_no, "date": ymd, "count": len(rows), "showtimes": rows}
 
     # ---- 타겟 CRUD ----
     def list_targets(self) -> list[dict]:
-        return [{"name": t.get("name"), "mode": t.get("mode"),
-                 "site_no": t.get("site_no"), "movie": t.get("movie_filter"),
-                 "screen": t.get("screen_filter")}
-                for t in self.store.list()]
+        return [_summarize_target(t) for t in self.store.list()]
 
-    def add_monitor(self, **kw) -> dict:
-        """감시 타겟을 만들어 저장하고, 모니터가 켜져 있으면 라이브로 넣습니다."""
+    def add_monitor(self, theater: str = "", **kw) -> dict:
+        """감시 타겟을 만들어 저장하고, 모니터가 켜져 있으면 라이브로 넣습니다.
+
+        극장은 theater("용산")로 줘도 site_no 로 바뀝니다. dates 자연어 OK.
+        """
+        if theater and not kw.get("site_no"):
+            kw["site_no"] = resolve_theater(theater)
+        if "dates" in kw:
+            ymds = resolve_dates(kw["dates"])
+            kw["dates"] = ymds or "all"
         target = build_target(**kw)
         saved = self.ctl.add_target(target)   # 내부에서 validate
-        return {"ok": True, "added": saved["name"],
+        return {"ok": True, "added": _summarize_target(saved),
                 "running": self.ctl.is_running()}
 
     def remove_monitor(self, name: str) -> dict:
@@ -115,7 +157,9 @@ class AgentTools:
                 "message": "감시 중지" if stopped else "돌고 있지 않았음"}
 
     def monitoring_status(self) -> dict:
-        return self.ctl.status()
+        targets = [_summarize_target(t) for t in self.store.list()]
+        return {"running": self.ctl.is_running(),
+                "target_count": len(targets), "targets": targets}
 
     # ---- LLM 디스패치 ----
     def dispatch(self, name: str, args: dict):
@@ -135,18 +179,21 @@ class AgentTools:
 SCHEMAS = [
     {
         "name": "search_showtimes",
-        "description": "극장(site_no)과 날짜(YYYYMMDD)의 상영 회차를 조회한다. "
-                       "영화/상영관 키워드로 거를 수 있다. 타겟을 추가하기 전에 "
-                       "원하는 회차·상영관이 실제로 있는지 확인하는 용도.",
+        "description": "극장과 날짜의 상영 회차를 조회한다. 영화/상영관 키워드로 "
+                       "거를 수 있다. 타겟을 추가하기 전에 원하는 회차·상영관이 "
+                       "실제로 있는지 확인하는 용도. 극장은 theater(극장명)나 "
+                       "site_no 중 아무거나, 날짜는 자연어도 된다.",
         "input_schema": {
             "type": "object",
             "properties": {
-                "site_no": {"type": "string", "description": "CGV 극장 코드 (예 0013=용산)"},
-                "date": {"type": "string", "description": "YYYYMMDD"},
+                "theater": {"type": "string", "description": "극장명, 예: 용산/천호/왕십리"},
+                "site_no": {"type": "string", "description": "CGV 극장 코드 (예 0013)"},
+                "date": {"type": "string",
+                         "description": "YYYYMMDD 또는 자연어(내일, 금요일, 1220)"},
                 "movie": {"type": "string"},
                 "screen": {"type": "string", "description": "예: IMAX"},
             },
-            "required": ["site_no", "date"],
+            "required": ["date"],
         },
     },
     {
@@ -157,12 +204,14 @@ SCHEMAS = [
     {
         "name": "add_monitor",
         "description": "감시 타겟을 추가한다. 추가 전에 search_showtimes 로 "
-                       "회차·상영관을 확인하고, name 은 사람이 알아볼 수 있게 짓는다.",
+                       "회차·상영관을 확인하고, name 은 사람이 알아볼 수 있게 짓는다. "
+                       "극장은 theater(극장명)나 site_no 중 하나는 꼭 준다.",
         "input_schema": {
             "type": "object",
             "properties": {
                 "name": {"type": "string"},
-                "site_no": {"type": "string"},
+                "theater": {"type": "string", "description": "극장명, 예: 용산"},
+                "site_no": {"type": "string", "description": "극장 코드(theater 대신)"},
                 "movie": {"type": "string", "description": "movie_filter 키워드"},
                 "screen": {"type": "string", "description": "기본 IMAX"},
                 "mode": {"type": "string", "enum": ["cancel", "open"],
@@ -173,14 +222,15 @@ SCHEMAS = [
                             "description": "좌석 번호 범위 [lo, hi]"},
                 "min_consecutive": {"type": "integer", "description": "연석 수"},
                 "tickets": {"type": "integer"},
-                "dates": {"description": "all 또는 {from,to} 또는 [YYYYMMDD...]"},
+                "dates": {"description": "all, 또는 자연어(주말, 내일, 금요일), "
+                                         "또는 {from,to}, 또는 [YYYYMMDD...]"},
                 "weekday": {"type": "array", "items": {"type": "string"},
                             "description": "평일 시간창 [lo,hi], 예 [\"20:00\",\"24:00\"]"},
                 "weekend": {"type": "array", "items": {"type": "string"}},
                 "auto_book": {"type": "boolean"},
                 "auto_pay": {"type": "boolean"},
             },
-            "required": ["name", "site_no", "movie", "mode"],
+            "required": ["name", "movie", "mode"],
         },
     },
     {

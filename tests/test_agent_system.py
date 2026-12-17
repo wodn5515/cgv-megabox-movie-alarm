@@ -5,18 +5,19 @@ CGV·웹훅을 때리므로 절대 하지 않습니다 — 메서드만 직접 �
 
 실행: venv/bin/python tests/test_agent_system.py
 """
-import json
 import os
 import sys
 import tempfile
+from datetime import date
 from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.agent import MonitorAgent
-from src.agent_tools import AgentTools, build_target
+from src.agent_tools import AgentTools
 from src.control import MonitorController
 from src.monitor import ScheduleMonitor
+from src.nlu import resolve_dates, resolve_theater
 from src.targets_store import TargetError, TargetStore
 
 
@@ -96,29 +97,68 @@ def _tools(tmp):
 def test_agent_tools():
     with tempfile.TemporaryDirectory() as d:
         t, ctl = _tools(d)
-        # 검색 필터
-        rows = t.search_showtimes("0013", "20261220", movie="듄", screen="IMAX")
-        assert len(rows) == 1 and rows[0]["time"] == "22:25"
-        # 추가(미기동이라 저장만) + 영속
-        r = t.add_monitor(name="용산취소", site_no="0013", movie="듄-파트 3",
+        # 검색 필터 (site_no + YYYYMMDD)
+        res = t.search_showtimes(site_no="0013", date="20261220",
+                                 movie="듄", screen="IMAX")
+        assert res["count"] == 1 and res["showtimes"][0]["time"] == "22:25"
+        assert res["site_no"] == "0013" and res["date"] == "20261220"
+        # 극장명 + 자연어 날짜도 통함 (fake_fetch 는 인자 무시 → 2건)
+        res2 = t.search_showtimes(theater="용산", date="내일")
+        assert res2["site_no"] == "0013" and res2["count"] == 2
+        # 추가: 극장명 + 자연어 날짜 (미기동이라 저장만) + 영속
+        r = t.add_monitor(name="용산취소", theater="용산", movie="듄-파트 3",
                           mode="cancel", rows=["G", "H"], seat_no=[14, 31],
-                          weekday=["20:00", "24:00"])
+                          dates="주말", weekday=["20:00", "24:00"])
         assert r["ok"] and r["running"] is False
-        saved = ctl.status()["targets"]
-        assert "용산취소" in saved
-        # build_target 모양 확인
+        assert r["added"]["site_no"] == "0013"       # 극장명이 코드로
+        assert "용산취소" in ctl.status()["targets"]
         tgt = next(x for x in t.store.list() if x["name"] == "용산취소")
         assert tgt["seats"]["rows"] == ["G", "H"]
         assert tgt["time_rules"]["weekday"] == ["20:00", "24:00"]
-        assert tgt["mode"] == "cancel"
+        assert isinstance(tgt["dates"], list) and len(tgt["dates"]) == 2  # 주말→2일
+        # 상태 요약에 사람이 읽을 summary 가 들어감
+        st = t.monitoring_status()
+        assert st["target_count"] >= 1 and "summary" in st["targets"][0]
         # 제거
         assert t.remove_monitor("용산취소")["ok"] is True
-        # dispatch: 알 수 없는 툴 / 검증 에러를 메시지로
+        # dispatch: 알 수 없는 툴 / 검증 에러·모르는 극장을 메시지로
         assert "error" in t.dispatch("nope", {})
-        bad = t.dispatch("add_monitor", {"name": "", "site_no": "0013",
-                                         "movie": "x", "mode": "cancel"})
-        assert "error" in bad
+        assert "error" in t.dispatch("add_monitor", {
+            "name": "", "site_no": "0013", "movie": "x", "mode": "cancel"})
+        assert "error" in t.dispatch("add_monitor", {
+            "name": "엉뚱", "theater": "없는극장", "movie": "x", "mode": "cancel"})
     print("  test_agent_tools PASS")
+
+
+def test_nlu():
+    t = date(2026, 12, 17)                           # 목요일
+    assert resolve_theater("용산") == "0013"
+    assert resolve_theater("천호") == "0199"
+    assert resolve_theater("0040") == "0040"         # 4자리는 그대로
+    assert resolve_dates("오늘", t) == ["20261217"]
+    assert resolve_dates("내일", t) == ["20261218"]
+    assert resolve_dates("주말", t) == ["20261219", "20261220"]
+    assert resolve_dates("다음주말", t) == ["20261226", "20261227"]
+    assert resolve_dates("금요일", t) == ["20261218"]
+    assert resolve_dates("월요일", t) == ["20261221"]   # 이번주 월은 지남→다음주
+    assert resolve_dates("1220", t) == ["20261220"]
+    assert resolve_dates("2026-12-25", t) == ["20261225"]
+    assert resolve_dates("20일", t) == ["20261220"]
+    assert resolve_dates("all", t) == [] and resolve_dates("", t) == []
+    assert resolve_dates(["오늘", "내일"], t) == ["20261217", "20261218"]
+    assert resolve_dates("내일, 주말", t) == ["20261218", "20261219", "20261220"]
+    for bad in ("헛소리", "13/40"):
+        try:
+            resolve_dates(bad, t)
+            assert False, f"{bad} 통과하면 안 됨"
+        except TargetError:
+            pass
+    try:
+        resolve_theater("부산극장")
+        assert False, "모르는 극장 통과하면 안 됨"
+    except TargetError:
+        pass
+    print("  test_nlu PASS")
 
 
 def test_agent_loop():
@@ -155,6 +195,7 @@ def test_agent_loop():
 if __name__ == "__main__":
     test_target_store()
     test_monitor_live_mutation()
+    test_nlu()
     test_agent_tools()
     test_agent_loop()
     print("ALL PASS")
